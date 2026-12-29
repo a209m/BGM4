@@ -1,0 +1,13 @@
+build/
+build-host/
+*.o
+*.elf
+*.oelf
+*.bin
+*.pkg
+*.tmp
+*.tmp.*
+third_party/sdl2/src/
+third_party/sdl2/lib/
+third_party/curl_mbedtls/src/
+third_party/curl_mbedtls/lib/
