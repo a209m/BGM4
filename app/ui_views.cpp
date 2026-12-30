@@ -184,13 +184,21 @@ static char *build_single_track_payload(const bgm4_track_t *t, int replace_mode)
     return out;
 }
 
-static int post_config_sync(bgm4_ipc_client_t *cli, const bgm4_config_t *cfg) {
-    if (!cli || !cfg) {
-        return -1;
+static void mark_config_dirty(bgm4_ui_state_t *ui) {
+    if (!ui) {
+        return;
+    }
+    ui->config_dirty = 1;
+    ui->config_dirty_gen++;
+}
+
+static char *build_config_sync_json(const bgm4_config_t *cfg) {
+    if (!cfg) {
+        return nullptr;
     }
     cJSON *root = cJSON_CreateObject();
     if (!root) {
-        return -1;
+        return nullptr;
     }
     /* Patch only bookmarks/pinned_playlists so server URL, user, stations, and password are never wiped. */
 
@@ -220,12 +228,53 @@ static int post_config_sync(bgm4_ipc_client_t *cli, const bgm4_config_t *cfg) {
 
     char *json = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
+    return json;
+}
+
+static int post_config_sync(bgm4_ipc_client_t *cli, const bgm4_config_t *cfg) {
+    if (!cli || !cfg) {
+        return -1;
+    }
+    char *json = build_config_sync_json(cfg);
     if (!json) {
         return -1;
     }
     int rc = ipc_client_post_action(cli, BGM4_ROUTE_CONFIG, json);
     cJSON_free(json);
     return rc;
+}
+
+static void sync_pending_config(bgm4_ui_state_t *ui, bgm4_ipc_client_t *cli) {
+    if (!ui || !cli || !ui->config_dirty) {
+        return;
+    }
+    if (ui->config_dirty_gen == 0U) {
+        ui->config_dirty_gen = 1U;
+    }
+    if (ui->config_posted_gen < ui->config_dirty_gen) {
+        if (post_config_sync(cli, &ui->config) == 0) {
+            ui->config_posted_gen = ui->config_dirty_gen;
+            ui->config_ack_base_rev = ipc_client_get_config_post_enq_rev(cli);
+            ui->config_wait_ticks = 0U;
+        }
+    } else {
+        uint64_t cur_ack = ipc_client_get_config_post_ack_rev(cli);
+        if (ui->config_ack_base_rev > 0U && cur_ack >= ui->config_ack_base_rev) {
+            ui->config_dirty = 0;
+            ui->config_wait_ticks = 0U;
+            if (ipc_client_get_config(cli, &ui->config) == 0) {
+                ui->synced_config_rev = ipc_client_get_config_rev(cli);
+                ui->has_synced_config = 1;
+                ui->dirty = 1;
+            }
+        } else {
+            ui->config_wait_ticks++;
+            if (ui->config_wait_ticks >= 60U) {
+                ui->config_posted_gen = 0U;
+                ui->config_wait_ticks = 0U;
+            }
+        }
+    }
 }
 
 static void make_station_track(const bgm4_radio_station_t *st, uint32_t idx, bgm4_track_t *out) {
@@ -303,22 +352,22 @@ static const bgm4_track_t *bookmark_target_track(const bgm4_ui_state_t *ui) {
     return nullptr;
 }
 
-static void post_volume(bgm4_ipc_client_t *cli, int vol) {
+static int post_volume(bgm4_ipc_client_t *cli, int vol) {
     if (!cli) {
-        return;
+        return 0;
     }
     char body[64];
     snprintf(body, sizeof(body), "{\"%s\":%d}", BGM4_JSON_VOLUME, vol);
-    ipc_client_post_action(cli, BGM4_ROUTE_VOLUME, body);
+    return ipc_client_post_action(cli, BGM4_ROUTE_VOLUME, body);
 }
 
-static void post_seek(bgm4_ipc_client_t *cli, uint32_t pos_ms, const char *expected_track_id) {
+static int post_seek(bgm4_ipc_client_t *cli, uint32_t pos_ms, const char *expected_track_id) {
     if (!cli) {
-        return;
+        return 0;
     }
     cJSON *root = cJSON_CreateObject();
     if (!root) {
-        return;
+        return -1;
     }
     cJSON_AddNumberToObject(root, BGM4_JSON_POSITION_MS, static_cast<double>(pos_ms));
     if (expected_track_id && expected_track_id[0] != '\0') {
@@ -327,21 +376,22 @@ static void post_seek(bgm4_ipc_client_t *cli, uint32_t pos_ms, const char *expec
     char *body = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     if (!body) {
-        return;
+        return -1;
     }
-    ipc_client_post_action(cli, BGM4_ROUTE_SEEK, body);
+    int rc = ipc_client_post_action(cli, BGM4_ROUTE_SEEK, body);
     cJSON_free(body);
+    return rc;
 }
 
-static void post_mode(bgm4_ipc_client_t *cli, int shuffle, bgm4_repeat_mode_t repeat) {
+static int post_mode(bgm4_ipc_client_t *cli, int shuffle, bgm4_repeat_mode_t repeat) {
     if (!cli) {
-        return;
+        return 0;
     }
     char body[96];
     snprintf(body, sizeof(body), "{\"%s\":%d,\"%s\":%d}",
              BGM4_JSON_SHUFFLE, shuffle ? 1 : 0,
              BGM4_JSON_REPEAT, static_cast<int>(repeat));
-    ipc_client_post_action(cli, BGM4_ROUTE_MODE, body);
+    return ipc_client_post_action(cli, BGM4_ROUTE_MODE, body);
 }
 
 static void draw_pill(const char *label, uint32_t bg_hex, uint32_t fg_hex, uint32_t border_hex,
@@ -752,8 +802,8 @@ static void render_library(bgm4_ui_state_t *ui, float width, float height) {
             ImGui::SameLine(0.0f, 8.0f);
         }
     }
-    ImGui::SameLine(width - 150.0f);
-    if (ImGui::SmallButton("Pin USB0 Local")) {
+    ImGui::SameLine(width - 190.0f);
+    if (ImGui::SmallButton("[L3] Pin USB0 Local")) {
         bgm4_ui_toggle_pin(ui, "usb0-local", "USB0 Local");
     }
     draw_card_end();
@@ -768,9 +818,9 @@ static void render_library(bgm4_ui_state_t *ui, float width, float height) {
     char hdr_buf[64];
     snprintf(hdr_buf, sizeof(hdr_buf), "LOCAL CACHE & USB0 (%u)", ui->library_count);
     ImGui::TextColored(col_from_hex(BGM4_COL_TEXT_PRIMARY_HEX), "%s", hdr_buf);
-    ImGui::SameLine(list_w - 310.0f);
+    ImGui::SameLine(list_w - 380.0f);
     ImGui::TextColored(col_from_hex(BGM4_COL_TEXT_MUTED_HEX),
-                       "[L2/R2] A-Z  [X] Play  [Sq] Queue");
+                       "[L3] Pin  [L2/R2] A-Z  [X] Play  [Sq] Queue");
     ImGui::Separator();
     ImGui::Spacing();
 
@@ -1080,6 +1130,7 @@ static void render_settings(bgm4_ui_state_t *ui, float width, float height) {
         render_kv("[Tri]", "Cache / Clear / Repeat", BGM4_COL_TEXT_MUTED_HEX);
         render_kv("[L1 / R1]", "Switch Views", BGM4_COL_TEXT_MUTED_HEX);
         render_kv("[L2 / R2]", "A-Z Jump Rail", BGM4_COL_TEXT_MUTED_HEX);
+        render_kv("[L3]", "Pin USB0 Local", BGM4_COL_TEXT_MUTED_HEX);
         render_kv("[R3]", "Toggle Bookmark", BGM4_COL_TEXT_MUTED_HEX);
         render_kv("[OPTIONS]", "Play / Pause", BGM4_COL_TEXT_MUTED_HEX);
     }
@@ -1266,11 +1317,12 @@ extern "C" void bgm4_ui_sync_from_clients(bgm4_ui_state_t *ui, bgm4_ipc_client_t
             uint64_t qrev = 0;
             if (ipc_client_get_queue(cli, ui->queue, BGM4_QUEUE_MAX_TRACKS, &qcnt, &qrev) == 0) {
                 if (!ui->has_synced_queue || qcnt != ui->queue_count ||
-                    qrev != ui->synced_queue_rev) {
+                    qrev != ui->synced_server_queue_rev) {
                     ui->dirty = 1;
                 }
                 ui->queue_count = qcnt;
                 ui->synced_queue_rev = cli_qrev;
+                ui->synced_server_queue_rev = qrev;
                 ui->has_synced_queue = 1;
             }
         }
@@ -1287,9 +1339,7 @@ extern "C" void bgm4_ui_sync_from_clients(bgm4_ui_state_t *ui, bgm4_ipc_client_t
             }
         }
         if (ui->config_dirty) {
-            if (post_config_sync(cli, &ui->config) == 0) {
-                ui->config_dirty = 0;
-            }
+            sync_pending_config(ui, cli);
         } else {
             uint64_t cli_crev = ipc_client_get_config_rev(cli);
             if (!ui->has_synced_config || cli_crev != ui->synced_config_rev) {
@@ -1378,7 +1428,7 @@ extern "C" int bgm4_ui_toggle_bookmark(bgm4_ui_state_t *ui) {
             ui->config.bookmark_count--;
             clamp_selected_row(ui);
             ui->dirty = 1;
-            ui->config_dirty = 1;
+            mark_config_dirty(ui);
             set_toast(ui, "Bookmark removed");
             return 0;
         }
@@ -1393,7 +1443,7 @@ extern "C" int bgm4_ui_toggle_bookmark(bgm4_ui_state_t *ui) {
             ui->config.bookmark_count--;
             clamp_selected_row(ui);
             ui->dirty = 1;
-            ui->config_dirty = 1;
+            mark_config_dirty(ui);
             set_toast(ui, "Bookmark removed");
             return 0;
         }
@@ -1408,7 +1458,7 @@ extern "C" int bgm4_ui_toggle_bookmark(bgm4_ui_state_t *ui) {
     copy_str(bm->title, sizeof(bm->title), tr->title[0] ? tr->title : tr->id);
     bm->position_ms = ui->state.position_ms;
     ui->dirty = 1;
-    ui->config_dirty = 1;
+    mark_config_dirty(ui);
     set_toast(ui, "Bookmark saved");
     return 1;
 }
@@ -1424,7 +1474,7 @@ extern "C" int bgm4_ui_toggle_pin(bgm4_ui_state_t *ui, const char *playlist_id, 
             }
             ui->config.pinned_count--;
             ui->dirty = 1;
-            ui->config_dirty = 1;
+            mark_config_dirty(ui);
             set_toast(ui, "Playlist unpinned");
             return 0;
         }
@@ -1438,9 +1488,30 @@ extern "C" int bgm4_ui_toggle_pin(bgm4_ui_state_t *ui, const char *playlist_id, 
     copy_str(pin->id, sizeof(pin->id), playlist_id);
     copy_str(pin->name, sizeof(pin->name), (name && name[0]) ? name : playlist_id);
     ui->dirty = 1;
-    ui->config_dirty = 1;
+    mark_config_dirty(ui);
     set_toast(ui, "Playlist pinned");
     return 1;
+}
+
+extern "C" int bgm4_ui_flush_config_sync(bgm4_ui_state_t *ui, bgm4_ipc_client_t *cli) {
+    if (!ui || !cli) {
+        return -1;
+    }
+    if (!ui->config_dirty) {
+        return 0;
+    }
+    char *json = build_config_sync_json(&ui->config);
+    if (!json) {
+        return -1;
+    }
+    int rc = ipc_client_post_sync(cli, BGM4_ROUTE_CONFIG, json, nullptr);
+    cJSON_free(json);
+    if (rc == 0) {
+        ui->config_dirty = 0;
+        ui->config_posted_gen = ui->config_dirty_gen;
+        ui->config_wait_ticks = 0U;
+    }
+    return rc;
 }
 
 extern "C" int bgm4_ui_handle_input(bgm4_ui_state_t *ui, const bgm4_input_t *in,
@@ -1472,21 +1543,27 @@ extern "C" int bgm4_ui_handle_input(bgm4_ui_state_t *ui, const bgm4_input_t *in,
         bgm4_ui_az_jump(ui, 1);
         changed = 1;
     }
+    if (in->l3 && ui->active_view == BGM4_VIEW_LIBRARY) {
+        bgm4_ui_toggle_pin(ui, "usb0-local", "USB0 Local");
+        changed = 1;
+    }
     if (in->r3) {
         bgm4_ui_toggle_bookmark(ui);
         changed = 1;
     }
     if (in->options) {
-        if (cli) {
-            ipc_client_post_action(cli, BGM4_ROUTE_TOGGLE, "{}");
+        int rc = cli ? ipc_client_post_action(cli, BGM4_ROUTE_TOGGLE, "{}") : 0;
+        if (rc == 0) {
+            if (ui->state.status == BGM4_STATUS_PLAYING) {
+                ui->state.status = BGM4_STATUS_PAUSED;
+            } else if (ui->state.status == BGM4_STATUS_PAUSED ||
+                       ui->state.status == BGM4_STATUS_STOPPED) {
+                ui->state.status = BGM4_STATUS_PLAYING;
+            }
+            set_toast(ui, "Play / Pause");
+        } else {
+            set_toast(ui, "Action failed");
         }
-        if (ui->state.status == BGM4_STATUS_PLAYING) {
-            ui->state.status = BGM4_STATUS_PAUSED;
-        } else if (ui->state.status == BGM4_STATUS_PAUSED ||
-                   ui->state.status == BGM4_STATUS_STOPPED) {
-            ui->state.status = BGM4_STATUS_PLAYING;
-        }
-        set_toast(ui, "Play / Pause");
         changed = 1;
     }
     if (in->up) {
@@ -1504,16 +1581,24 @@ extern "C" int bgm4_ui_handle_input(bgm4_ui_state_t *ui, const bgm4_input_t *in,
     }
     if (in->left) {
         if (ui->active_view == BGM4_VIEW_NOW_PLAYING) {
-            ui->state.position_ms = (ui->state.position_ms >= 10000U)
+            uint32_t next_pos = (ui->state.position_ms >= 10000U)
                 ? (ui->state.position_ms - 10000U)
                 : 0U;
-            post_seek(cli, ui->state.position_ms,
-                      ui->state.has_now_playing ? ui->state.now_playing.id : nullptr);
-            set_toast(ui, "Seek -10s");
+            if (post_seek(cli, next_pos,
+                          ui->state.has_now_playing ? ui->state.now_playing.id : nullptr) == 0) {
+                ui->state.position_ms = next_pos;
+                set_toast(ui, "Seek -10s");
+            } else {
+                set_toast(ui, "Action failed");
+            }
         } else {
-            ui->state.volume = (ui->state.volume >= 5) ? (ui->state.volume - 5) : 0;
-            post_volume(cli, ui->state.volume);
-            set_toast(ui, "Volume -5%");
+            int next_vol = (ui->state.volume >= 5) ? (ui->state.volume - 5) : 0;
+            if (post_volume(cli, next_vol) == 0) {
+                ui->state.volume = next_vol;
+                set_toast(ui, "Volume -5%");
+            } else {
+                set_toast(ui, "Action failed");
+            }
         }
         changed = 1;
     }
@@ -1523,14 +1608,21 @@ extern "C" int bgm4_ui_handle_input(bgm4_ui_state_t *ui, const bgm4_input_t *in,
             if (ui->state.duration_ms > 0U && next_pos > ui->state.duration_ms) {
                 next_pos = ui->state.duration_ms;
             }
-            ui->state.position_ms = next_pos;
-            post_seek(cli, ui->state.position_ms,
-                      ui->state.has_now_playing ? ui->state.now_playing.id : nullptr);
-            set_toast(ui, "Seek +10s");
+            if (post_seek(cli, next_pos,
+                          ui->state.has_now_playing ? ui->state.now_playing.id : nullptr) == 0) {
+                ui->state.position_ms = next_pos;
+                set_toast(ui, "Seek +10s");
+            } else {
+                set_toast(ui, "Action failed");
+            }
         } else {
-            ui->state.volume = (ui->state.volume <= 95) ? (ui->state.volume + 5) : 100;
-            post_volume(cli, ui->state.volume);
-            set_toast(ui, "Volume +5%");
+            int next_vol = (ui->state.volume <= 95) ? (ui->state.volume + 5) : 100;
+            if (post_volume(cli, next_vol) == 0) {
+                ui->state.volume = next_vol;
+                set_toast(ui, "Volume +5%");
+            } else {
+                set_toast(ui, "Action failed");
+            }
         }
         changed = 1;
     }
@@ -1547,47 +1639,62 @@ extern "C" int bgm4_ui_handle_input(bgm4_ui_state_t *ui, const bgm4_input_t *in,
     if (in->cross) {
         char payload[128];
         switch (ui->active_view) {
-            case BGM4_VIEW_NOW_PLAYING:
-                if (cli) {
-                    ipc_client_post_action(cli, BGM4_ROUTE_TOGGLE, "{}");
-                }
-                if (ui->state.status == BGM4_STATUS_PLAYING) {
-                    ui->state.status = BGM4_STATUS_PAUSED;
+            case BGM4_VIEW_NOW_PLAYING: {
+                int rc = cli ? ipc_client_post_action(cli, BGM4_ROUTE_TOGGLE, "{}") : 0;
+                if (rc == 0) {
+                    if (ui->state.status == BGM4_STATUS_PLAYING) {
+                        ui->state.status = BGM4_STATUS_PAUSED;
+                    } else {
+                        ui->state.status = BGM4_STATUS_PLAYING;
+                    }
+                    set_toast(ui, "Play / Pause");
                 } else {
-                    ui->state.status = BGM4_STATUS_PLAYING;
+                    set_toast(ui, "Action failed");
                 }
-                set_toast(ui, "Play / Pause");
                 break;
+            }
             case BGM4_VIEW_QUEUE:
                 if (ui->selected_row >= 0 &&
                     static_cast<uint32_t>(ui->selected_row) < ui->queue_count) {
-                    ui->state.current_index = ui->selected_row;
-                    ui->state.now_playing = ui->queue[ui->selected_row];
-                    ui->state.has_now_playing = 1;
-                    ui->state.status = BGM4_STATUS_PLAYING;
+                    int rc = 0;
                     if (cli) {
                         snprintf(payload, sizeof(payload), "{\"%s\":%d}",
                                  BGM4_JSON_INDEX, ui->selected_row);
-                        ipc_client_post_action(cli, BGM4_ROUTE_PLAY, payload);
+                        rc = ipc_client_post_action(cli, BGM4_ROUTE_PLAY, payload);
                     }
-                    set_toast(ui, "Playing queue item");
+                    if (rc == 0) {
+                        ui->state.current_index = ui->selected_row;
+                        ui->state.now_playing = ui->queue[ui->selected_row];
+                        ui->state.has_now_playing = 1;
+                        ui->state.status = BGM4_STATUS_PLAYING;
+                        set_toast(ui, "Playing queue item");
+                    } else {
+                        set_toast(ui, "Action failed");
+                    }
                 }
                 break;
             case BGM4_VIEW_LIBRARY:
                 if (ui->selected_row >= 0 &&
                     static_cast<uint32_t>(ui->selected_row) < ui->library_count) {
                     const bgm4_track_t *tr = &ui->library[ui->selected_row];
+                    int rc = 0;
                     if (cli) {
                         char *json = build_single_track_payload(tr, 1);
-                        if (json) {
-                            ipc_client_post_action(cli, BGM4_ROUTE_QUEUE_REPLACE, json);
+                        if (!json) {
+                            rc = -1;
+                        } else {
+                            rc = ipc_client_post_action(cli, BGM4_ROUTE_QUEUE_REPLACE, json);
                             cJSON_free(json);
                         }
                     }
-                    ui->state.now_playing = *tr;
-                    ui->state.has_now_playing = 1;
-                    ui->state.status = BGM4_STATUS_PLAYING;
-                    set_toast(ui, "Playing track");
+                    if (rc == 0) {
+                        ui->state.now_playing = *tr;
+                        ui->state.has_now_playing = 1;
+                        ui->state.status = BGM4_STATUS_PLAYING;
+                        set_toast(ui, "Playing track");
+                    } else {
+                        set_toast(ui, "Action failed");
+                    }
                 }
                 break;
             case BGM4_VIEW_DISCOVER:
@@ -1596,21 +1703,31 @@ extern "C" int bgm4_ui_handle_input(bgm4_ui_state_t *ui, const bgm4_input_t *in,
                     bgm4_track_t tr;
                     make_station_track(&ui->config.stations[ui->selected_row],
                                        static_cast<uint32_t>(ui->selected_row), &tr);
+                    int rc = 0;
                     if (cli) {
                         char *json = build_single_track_payload(&tr, 1);
-                        if (json) {
-                            ipc_client_post_action(cli, BGM4_ROUTE_QUEUE_REPLACE, json);
+                        if (!json) {
+                            rc = -1;
+                        } else {
+                            rc = ipc_client_post_action(cli, BGM4_ROUTE_QUEUE_REPLACE, json);
                             cJSON_free(json);
                         }
                     }
-                    ui->state.now_playing = tr;
-                    ui->state.has_now_playing = 1;
-                    ui->state.status = BGM4_STATUS_BUFFERING;
-                    set_toast(ui, "Tuning station");
+                    if (rc == 0) {
+                        ui->state.now_playing = tr;
+                        ui->state.has_now_playing = 1;
+                        ui->state.status = BGM4_STATUS_BUFFERING;
+                        set_toast(ui, "Tuning station");
+                    } else {
+                        set_toast(ui, "Action failed");
+                    }
                 } else if (cli) {
-                    ipc_client_post_action(cli, BGM4_ROUTE_SUBSONIC_BROWSE,
-                                           "{\"mode\":\"random\"}");
-                    set_toast(ui, "Subsonic browse requested");
+                    if (ipc_client_post_action(cli, BGM4_ROUTE_SUBSONIC_BROWSE,
+                                               "{\"mode\":\"random\"}") == 0) {
+                        set_toast(ui, "Subsonic browse requested");
+                    } else {
+                        set_toast(ui, "Action failed");
+                    }
                 }
                 break;
             case BGM4_VIEW_BOOKMARKS:
@@ -1618,22 +1735,32 @@ extern "C" int bgm4_ui_handle_input(bgm4_ui_state_t *ui, const bgm4_input_t *in,
                     static_cast<uint32_t>(ui->selected_row) < ui->config.bookmark_count) {
                     const bgm4_bookmark_t *bm = &ui->config.bookmarks[ui->selected_row];
                     bool found = false;
+                    uint32_t found_idx = 0U;
                     for (uint32_t i = 0; i < ui->queue_count; ++i) {
                         if (strcmp(ui->queue[i].id, bm->track_id) == 0) {
                             found = true;
-                            ui->state.current_index = static_cast<int>(i);
-                            if (cli) {
-                                snprintf(payload, sizeof(payload), "{\"%s\":%u}",
-                                         BGM4_JSON_INDEX, i);
-                                ipc_client_post_action(cli, BGM4_ROUTE_PLAY, payload);
-                            }
+                            found_idx = i;
                             break;
                         }
                     }
                     if (found) {
-                        ui->state.position_ms = bm->position_ms;
-                        post_seek(cli, bm->position_ms, bm->track_id);
-                        set_toast(ui, "Jumped to bookmark");
+                        int rc = 0;
+                        if (cli) {
+                            snprintf(payload, sizeof(payload), "{\"%s\":%u}",
+                                     BGM4_JSON_INDEX, found_idx);
+                            rc = ipc_client_post_action(cli, BGM4_ROUTE_PLAY, payload);
+                        }
+                        if (rc != 0) {
+                            set_toast(ui, "Action failed");
+                        } else {
+                            ui->state.current_index = static_cast<int>(found_idx);
+                            if (post_seek(cli, bm->position_ms, bm->track_id) == 0) {
+                                ui->state.position_ms = bm->position_ms;
+                                set_toast(ui, "Jumped to bookmark");
+                            } else {
+                                set_toast(ui, "Action failed");
+                            }
+                        }
                     } else {
                         set_toast(ui, "Bookmarked track not in queue");
                     }
@@ -1642,15 +1769,21 @@ extern "C" int bgm4_ui_handle_input(bgm4_ui_state_t *ui, const bgm4_input_t *in,
             case BGM4_VIEW_OFFLINE: {
                 const bgm4_track_t *tr = offline_selected_track(ui);
                 if (tr && dl) {
-                    offline_dl_enqueue(dl, tr);
-                    set_toast(ui, "Queued for offline cache");
+                    if (offline_dl_enqueue(dl, tr) == 0) {
+                        set_toast(ui, "Queued for offline cache");
+                    } else {
+                        set_toast(ui, "Offline enqueue failed");
+                    }
                 }
                 break;
             }
             case BGM4_VIEW_SETTINGS:
                 if (cli) {
-                    ipc_client_request_refresh_library(cli);
-                    set_toast(ui, "Library refresh requested");
+                    if (ipc_client_request_refresh_library(cli) == 0) {
+                        set_toast(ui, "Library refresh requested");
+                    } else {
+                        set_toast(ui, "Action failed");
+                    }
                 }
                 break;
             default:
@@ -1661,65 +1794,93 @@ extern "C" int bgm4_ui_handle_input(bgm4_ui_state_t *ui, const bgm4_input_t *in,
     if (in->square) {
         char payload[128];
         switch (ui->active_view) {
-            case BGM4_VIEW_NOW_PLAYING:
-                ui->state.shuffle = ui->state.shuffle ? 0 : 1;
-                post_mode(cli, ui->state.shuffle, ui->state.repeat);
-                set_toast(ui, ui->state.shuffle ? "Shuffle ON" : "Shuffle OFF");
+            case BGM4_VIEW_NOW_PLAYING: {
+                int next_shuffle = ui->state.shuffle ? 0 : 1;
+                if (post_mode(cli, next_shuffle, ui->state.repeat) == 0) {
+                    ui->state.shuffle = next_shuffle;
+                    set_toast(ui, ui->state.shuffle ? "Shuffle ON" : "Shuffle OFF");
+                } else {
+                    set_toast(ui, "Action failed");
+                }
                 break;
+            }
             case BGM4_VIEW_QUEUE:
                 if (ui->selected_row >= 0 &&
                     static_cast<uint32_t>(ui->selected_row) < ui->queue_count) {
                     uint32_t rm = static_cast<uint32_t>(ui->selected_row);
-                    for (uint32_t i = rm; i + 1U < ui->queue_count; ++i) {
-                        ui->queue[i] = ui->queue[i + 1U];
-                    }
-                    ui->queue_count--;
-                    if (ui->state.current_index == static_cast<int>(rm)) {
-                        ui->state.current_index = -1;
-                    } else if (ui->state.current_index > static_cast<int>(rm)) {
-                        ui->state.current_index--;
-                    }
+                    int rc = 0;
                     if (cli) {
                         snprintf(payload, sizeof(payload), "{\"%s\":%u}", BGM4_JSON_INDEX, rm);
-                        ipc_client_post_action(cli, BGM4_ROUTE_QUEUE_REMOVE, payload);
+                        rc = ipc_client_post_action(cli, BGM4_ROUTE_QUEUE_REMOVE, payload);
                     }
-                    set_toast(ui, "Removed from queue");
+                    if (rc == 0) {
+                        for (uint32_t i = rm; i + 1U < ui->queue_count; ++i) {
+                            ui->queue[i] = ui->queue[i + 1U];
+                        }
+                        ui->queue_count--;
+                        if (ui->state.current_index == static_cast<int>(rm)) {
+                            ui->state.current_index = -1;
+                        } else if (ui->state.current_index > static_cast<int>(rm)) {
+                            ui->state.current_index--;
+                        }
+                        set_toast(ui, "Removed from queue");
+                    } else {
+                        set_toast(ui, "Action failed");
+                    }
                 }
                 break;
             case BGM4_VIEW_LIBRARY:
                 if (ui->selected_row >= 0 &&
                     static_cast<uint32_t>(ui->selected_row) < ui->library_count) {
-                    const bgm4_track_t *tr = &ui->library[ui->selected_row];
-                    if (ui->queue_count < BGM4_QUEUE_MAX_TRACKS) {
-                        ui->queue[ui->queue_count++] = *tr;
+                    if (ui->queue_count >= BGM4_QUEUE_MAX_TRACKS) {
+                        set_toast(ui, "Queue full");
+                        break;
                     }
+                    const bgm4_track_t *tr = &ui->library[ui->selected_row];
+                    int rc = 0;
                     if (cli) {
                         char *json = build_single_track_payload(tr, 0);
-                        if (json) {
-                            ipc_client_post_action(cli, BGM4_ROUTE_QUEUE_APPEND, json);
+                        if (!json) {
+                            rc = -1;
+                        } else {
+                            rc = ipc_client_post_action(cli, BGM4_ROUTE_QUEUE_APPEND, json);
                             cJSON_free(json);
                         }
                     }
-                    set_toast(ui, "Added to queue");
+                    if (rc == 0) {
+                        ui->queue[ui->queue_count++] = *tr;
+                        set_toast(ui, "Added to queue");
+                    } else {
+                        set_toast(ui, "Action failed");
+                    }
                 }
                 break;
             case BGM4_VIEW_DISCOVER:
                 if (ui->selected_row >= 0 &&
                     static_cast<uint32_t>(ui->selected_row) < ui->config.station_count) {
+                    if (ui->queue_count >= BGM4_QUEUE_MAX_TRACKS) {
+                        set_toast(ui, "Queue full");
+                        break;
+                    }
                     bgm4_track_t tr;
                     make_station_track(&ui->config.stations[ui->selected_row],
                                        static_cast<uint32_t>(ui->selected_row), &tr);
-                    if (ui->queue_count < BGM4_QUEUE_MAX_TRACKS) {
-                        ui->queue[ui->queue_count++] = tr;
-                    }
+                    int rc = 0;
                     if (cli) {
                         char *json = build_single_track_payload(&tr, 0);
-                        if (json) {
-                            ipc_client_post_action(cli, BGM4_ROUTE_QUEUE_APPEND, json);
+                        if (!json) {
+                            rc = -1;
+                        } else {
+                            rc = ipc_client_post_action(cli, BGM4_ROUTE_QUEUE_APPEND, json);
                             cJSON_free(json);
                         }
                     }
-                    set_toast(ui, "Station added to queue");
+                    if (rc == 0) {
+                        ui->queue[ui->queue_count++] = tr;
+                        set_toast(ui, "Station added to queue");
+                    } else {
+                        set_toast(ui, "Action failed");
+                    }
                 }
                 break;
             case BGM4_VIEW_BOOKMARKS:
@@ -1730,7 +1891,7 @@ extern "C" int bgm4_ui_handle_input(bgm4_ui_state_t *ui, const bgm4_input_t *in,
                         ui->config.bookmarks[i] = ui->config.bookmarks[i + 1U];
                     }
                     ui->config.bookmark_count--;
-                    ui->config_dirty = 1;
+                    mark_config_dirty(ui);
                     set_toast(ui, "Bookmark deleted");
                 }
                 break;
@@ -1747,44 +1908,57 @@ extern "C" int bgm4_ui_handle_input(bgm4_ui_state_t *ui, const bgm4_input_t *in,
     }
     if (in->triangle) {
         switch (ui->active_view) {
-            case BGM4_VIEW_NOW_PLAYING:
-                ui->state.repeat = static_cast<bgm4_repeat_mode_t>(
+            case BGM4_VIEW_NOW_PLAYING: {
+                bgm4_repeat_mode_t next_rep = static_cast<bgm4_repeat_mode_t>(
                     (static_cast<int>(ui->state.repeat) + 1) % 3);
-                post_mode(cli, ui->state.shuffle, ui->state.repeat);
-                set_toast(ui, repeat_label(ui->state.repeat));
-                break;
-            case BGM4_VIEW_QUEUE:
-                ui->queue_count = 0U;
-                ui->state.current_index = -1;
-                ui->selected_row = 0;
-                if (cli) {
-                    ipc_client_post_action(cli, BGM4_ROUTE_QUEUE_CLEAR, "{}");
+                if (post_mode(cli, ui->state.shuffle, next_rep) == 0) {
+                    ui->state.repeat = next_rep;
+                    set_toast(ui, repeat_label(ui->state.repeat));
+                } else {
+                    set_toast(ui, "Action failed");
                 }
-                set_toast(ui, "Queue cleared");
                 break;
+            }
+            case BGM4_VIEW_QUEUE: {
+                int rc = cli ? ipc_client_post_action(cli, BGM4_ROUTE_QUEUE_CLEAR, "{}") : 0;
+                if (rc == 0) {
+                    ui->queue_count = 0U;
+                    ui->state.current_index = -1;
+                    ui->selected_row = 0;
+                    set_toast(ui, "Queue cleared");
+                } else {
+                    set_toast(ui, "Action failed");
+                }
+                break;
+            }
             case BGM4_VIEW_LIBRARY:
                 if (ui->selected_row >= 0 &&
                     static_cast<uint32_t>(ui->selected_row) < ui->library_count) {
-                    if (dl) {
-                        offline_dl_enqueue(dl, &ui->library[ui->selected_row]);
+                    if (dl && offline_dl_enqueue(dl, &ui->library[ui->selected_row]) == 0) {
+                        set_toast(ui, "Queued for offline cache");
+                    } else {
+                        set_toast(ui, dl ? "Offline enqueue failed" : "Downloader unavailable");
                     }
-                    set_toast(ui, "Queued for offline cache");
                 }
                 break;
-            case BGM4_VIEW_DISCOVER:
-                if (cli) {
-                    ipc_client_post_action(cli, BGM4_ROUTE_SUBSONIC_BROWSE,
-                                           "{\"mode\":\"random\"}");
+            case BGM4_VIEW_DISCOVER: {
+                int rc = cli ? ipc_client_post_action(cli, BGM4_ROUTE_SUBSONIC_BROWSE,
+                                                      "{\"mode\":\"random\"}") : 0;
+                if (rc == 0) {
+                    set_toast(ui, "Subsonic browse requested");
+                } else {
+                    set_toast(ui, "Action failed");
                 }
-                set_toast(ui, "Subsonic browse requested");
                 break;
+            }
             case BGM4_VIEW_OFFLINE: {
                 const bgm4_track_t *tr = offline_selected_track(ui);
                 if (tr) {
-                    if (dl) {
-                        offline_dl_enqueue(dl, tr);
+                    if (dl && offline_dl_enqueue(dl, tr) == 0) {
+                        set_toast(ui, "Queued for offline cache");
+                    } else {
+                        set_toast(ui, dl ? "Offline enqueue failed" : "Downloader unavailable");
                     }
-                    set_toast(ui, "Queued for offline cache");
                 }
                 break;
             }
@@ -1796,9 +1970,7 @@ extern "C" int bgm4_ui_handle_input(bgm4_ui_state_t *ui, const bgm4_input_t *in,
 
     if (changed) {
         if (cli && ui->config_dirty) {
-            if (post_config_sync(cli, &ui->config) == 0) {
-                ui->config_dirty = 0;
-            }
+            sync_pending_config(ui, cli);
         }
         ui->dirty = 1;
         clamp_selected_row(ui);

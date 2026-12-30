@@ -65,8 +65,21 @@ int main(void) {
     assert(bgm4_path_is_allowed(good) == 1);
     assert(bgm4_path_is_allowed(bad_dotdot) == 0);
     assert(bgm4_path_is_allowed(bad_prefix) == 0);
+    assert(bgm4_path_is_allowed(bgm4_path_token()) == 0);
+    assert(bgm4_path_is_allowed(bgm4_path_config()) == 0);
     assert(bgm4_path_is_allowed("relative/path.mp3") == 0);
     assert(bgm4_path_is_allowed("/etc/passwd") == 0);
+
+    /* mkdir_ok rejects regular file at root directory path */
+    char file_as_dir[320];
+    snprintf(file_as_dir, sizeof(file_as_dir), "%s/not_a_dir", root);
+    FILE *fdf = fopen(file_as_dir, "wb");
+    assert(fdf != NULL);
+    fclose(fdf);
+    bgm4_paths_set_test_root(file_as_dir, usb0);
+    assert(bgm4_ensure_dirs() == -ENOTDIR);
+    unlink(file_as_dir);
+    bgm4_paths_set_test_root(root, usb0);
 
     char san[64];
     assert(bgm4_sanitize_id("../bad:id/01_ok-2!", san, sizeof(san)) == 0);
@@ -96,7 +109,21 @@ int main(void) {
     free(buf);
     assert(bgm4_read_file_bounded(state_copy, 4, &buf, &blen) == -EFBIG);
 
-    /* Flex heap tracking + calloc + invalid-pointer free safety */
+    /* Flex heap tracking + calloc + split/coalesce + invalid-pointer free safety */
+    assert(bgm4_flex_heap_is_ready() == 0);
+    assert(bgm4_flex_heap_init(64 * 1024) == 0);
+    void *c1 = bgm4_heap_alloc(16 * 1024);
+    void *c2 = bgm4_heap_alloc(16 * 1024);
+    void *c3 = bgm4_heap_alloc(16 * 1024);
+    assert(c1 != NULL && c2 != NULL && c3 != NULL);
+    bgm4_heap_free(c2);
+    bgm4_heap_free(c1);
+    bgm4_heap_free(c3);
+    void *merged = bgm4_heap_alloc(48 * 1024);
+    assert(merged != NULL);
+    bgm4_heap_free(merged);
+    bgm4_flex_heap_destroy();
+
     assert(bgm4_flex_heap_is_ready() == 0);
     assert(bgm4_flex_heap_init(1024 * 1024) == 0);
     assert(bgm4_flex_heap_is_ready() == 1);
@@ -109,6 +136,7 @@ int main(void) {
     bgm4_heap_free((unsigned char *)p + 8); /* unaligned ptr must be ignored */
     bgm4_heap_stats_t st;
     bgm4_heap_stats(&st);
+    assert(st.budget_bytes == (uint64_t)(1024U * 1024U) + (uint64_t)BGM4_TRACKED_EXT_BUDGET);
     assert(st.used_bytes >= 5120 && st.peak_bytes >= 5120 && st.committed_bytes >= st.used_bytes);
     assert(bgm4_heap_alloc(2 * 1024 * 1024) == NULL); /* budget ceiling */
     bgm4_heap_free(cz);
@@ -119,7 +147,7 @@ int main(void) {
     bgm4_flex_heap_destroy();
     assert(bgm4_flex_heap_is_ready() == 0);
 
-    /* Tracked libc allocator accounting (used by cJSON hooks) + budget ceiling */
+    /* Tracked libc allocator accounting (used by cJSON hooks) + delta realloc + budget ceiling */
     void *ext = bgm4_tracked_alloc(2048);
     assert(ext != NULL);
     bgm4_heap_stats(&st);
@@ -139,6 +167,19 @@ int main(void) {
     void *rp3 = bgm4_tracked_realloc(rp2, 16);
     assert(rp3 != NULL && ((uintptr_t)rp3 & 15U) == 0U && memcmp(rp3, "BGM4REALLOC", 12) == 0);
     assert(bgm4_tracked_realloc(rp3, 0) == NULL);
+    /* Grow past half-budget proves delta-only reservation (no double-counting). */
+    size_t half_plus = (BGM4_TRACKED_EXT_BUDGET / 2U) + 1024U;
+    void *rh1 = bgm4_tracked_alloc(half_plus);
+    assert(rh1 != NULL);
+    void *rh2 = bgm4_tracked_realloc(rh1, BGM4_TRACKED_EXT_BUDGET - 4096U);
+    assert(rh2 != NULL);
+    bgm4_heap_stats(&st);
+    uint64_t grown_used = st.used_bytes;
+    void *rh3 = bgm4_tracked_realloc(rh2, 1024U);
+    assert(rh3 != NULL);
+    bgm4_heap_stats(&st);
+    assert(st.used_bytes < grown_used);
+    bgm4_tracked_free(rh3);
     bgm4_heap_stats(&st);
     assert(st.used_bytes == 0);
     assert(bgm4_thread_spawn(NULL, 0, "bad", log_worker, NULL) < 0);

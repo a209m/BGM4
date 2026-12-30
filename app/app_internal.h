@@ -54,6 +54,7 @@ typedef struct {
     int r1;
     int l2;
     int r2;
+    int l3;
     int r3;
     int options;
 } bgm4_input_t;
@@ -95,6 +96,8 @@ int ipc_client_get_config(bgm4_ipc_client_t *cli, bgm4_config_t *out);
 uint64_t ipc_client_get_queue_rev(const bgm4_ipc_client_t *cli);
 uint64_t ipc_client_get_library_rev(const bgm4_ipc_client_t *cli);
 uint64_t ipc_client_get_config_rev(const bgm4_ipc_client_t *cli);
+uint64_t ipc_client_get_config_post_enq_rev(const bgm4_ipc_client_t *cli);
+uint64_t ipc_client_get_config_post_ack_rev(const bgm4_ipc_client_t *cli);
 int ipc_client_post_action(bgm4_ipc_client_t *cli, const char *route, const char *json_body);
 int ipc_client_request_refresh_library(bgm4_ipc_client_t *cli);
 int ipc_client_sync_once(bgm4_ipc_client_t *cli);
@@ -107,6 +110,7 @@ bgm4_offline_dl_t *offline_dl_create(bgm4_ipc_client_t *cli);
 void offline_dl_destroy(bgm4_offline_dl_t *dl);
 int offline_dl_start(bgm4_offline_dl_t *dl);
 void offline_dl_stop(bgm4_offline_dl_t *dl);
+int offline_dl_timed_out(const bgm4_offline_dl_t *dl);
 int offline_dl_enqueue(bgm4_offline_dl_t *dl, const bgm4_track_t *track);
 void offline_dl_cancel_current(bgm4_offline_dl_t *dl);
 void offline_dl_get_snapshot(bgm4_offline_dl_t *dl, bgm4_dl_snapshot_t *out);
@@ -122,6 +126,10 @@ typedef struct {
     int az_rail_open;
     int dirty;
     int config_dirty;
+    uint64_t config_dirty_gen;
+    uint64_t config_posted_gen;
+    uint64_t config_ack_base_rev;
+    uint32_t config_wait_ticks;
     char status_toast[BGM4_MAX_STR_LEN];
     bgm4_playback_state_t state;
     bgm4_track_t queue[BGM4_QUEUE_MAX_TRACKS];
@@ -132,6 +140,7 @@ typedef struct {
     bgm4_dl_snapshot_t dl;
     int connected;
     uint64_t synced_queue_rev;
+    uint64_t synced_server_queue_rev;
     uint64_t synced_library_rev;
     uint64_t synced_config_rev;
     int has_synced_queue;
@@ -146,6 +155,7 @@ void bgm4_ui_sync_from_clients(bgm4_ui_state_t *ui, bgm4_ipc_client_t *cli,
 int bgm4_ui_az_jump(bgm4_ui_state_t *ui, int direction);
 int bgm4_ui_toggle_bookmark(bgm4_ui_state_t *ui);
 int bgm4_ui_toggle_pin(bgm4_ui_state_t *ui, const char *playlist_id, const char *name);
+int bgm4_ui_flush_config_sync(bgm4_ui_state_t *ui, bgm4_ipc_client_t *cli);
 int bgm4_ui_handle_input(bgm4_ui_state_t *ui, const bgm4_input_t *in,
                          bgm4_ipc_client_t *cli, bgm4_offline_dl_t *dl);
 void bgm4_ui_render(bgm4_ui_state_t *ui);

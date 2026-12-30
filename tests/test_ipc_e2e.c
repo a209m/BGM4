@@ -324,6 +324,45 @@ static void test_ipc_client_and_dl_regressions(void) {
     assert(snap.completed_count == 1U);
     offline_dl_stop(dl);
     offline_dl_destroy(dl);
+
+    /* Error message sanitization strips URL creds & query strings */
+    assert(mock_curl_add_route("baderr.example", "", NULL, 0, 0, 8, 0,
+                               CURLE_COULDNT_CONNECT) == 0);
+    bgm4_offline_dl_t *dl_err = offline_dl_create(NULL);
+    assert(dl_err != NULL);
+    bgm4_track_t etr;
+    memset(&etr, 0, sizeof(etr));
+    etr.source = BGM4_SOURCE_SUBSONIC;
+    etr.codec = BGM4_CODEC_MP3;
+    strcpy(etr.id, "err1");
+    strcpy(etr.url, "https://user:secretpass@baderr.example/stream?p=supersecret&u=bob");
+    assert(offline_dl_download_one_sync(dl_err, &etr, out_path, sizeof(out_path)) < 0);
+    offline_dl_get_snapshot(dl_err, &snap);
+    assert(snap.status == BGM4_DL_ERROR);
+    assert(strstr(snap.last_error, "secretpass") == NULL);
+    assert(strstr(snap.last_error, "supersecret") == NULL);
+    assert(strstr(snap.last_error, "baderr.example") != NULL);
+    offline_dl_destroy(dl_err);
+
+    /* offline_dl_stop() aborts stalled transfer promptly without timing out */
+    bgm4_offline_dl_t *dl_stop = offline_dl_create(NULL);
+    assert(dl_stop != NULL && offline_dl_start(dl_stop) == 0);
+    strcpy(tr.id, "st2");
+    strcpy(tr.url, "https://stall_dl.example/2.mp3");
+    assert(offline_dl_enqueue(dl_stop, &tr) == 0);
+    deadline = monotonic_ms_test() + 1000ULL;
+    do {
+        offline_dl_get_snapshot(dl_stop, &snap);
+        if (snap.status == BGM4_DL_DOWNLOADING && strcmp(snap.active_track_id, "st2") == 0) break;
+        struct timespec ts = { 0, 10000000L };
+        nanosleep(&ts, NULL);
+    } while (monotonic_ms_test() < deadline);
+    assert(snap.status == BGM4_DL_DOWNLOADING);
+    uint64_t stop_t0 = monotonic_ms_test();
+    offline_dl_stop(dl_stop);
+    assert(monotonic_ms_test() - stop_t0 < 1000ULL);
+    assert(offline_dl_timed_out(dl_stop) == 0);
+    offline_dl_destroy(dl_stop);
 }
 
 static int raw_http(uint16_t port, const char *req, char *resp, size_t resp_cap) {
@@ -440,13 +479,83 @@ int main(void) {
     raw_http(port, req, resp, sizeof(resp));
     assert(parse_status_code(resp) == 401);
 
-    /* 5. Content-Length > BGM4_IPC_MAX_BODY_BYTES (4 MiB) rejected (413) */
+    /* 4b. Authenticated POST /api/v1/playback/pause when stopped returns 409 Conflict */
+    snprintf(req, sizeof(req),
+             "POST /api/v1/playback/pause HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n"
+             "X-BGM4-Token: %s\r\nContent-Length: 2\r\n\r\n{}",
+             port, tok);
+    raw_http(port, req, resp, sizeof(resp));
+    assert(parse_status_code(resp) == 409);
+
+    /* 5. Content-Length > BGM4_IPC_MAX_BODY_BYTES (2 MiB) rejected (413) */
     snprintf(req, sizeof(req),
              "POST /api/v1/queue/replace HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n"
              "X-BGM4-Token: %s\r\nContent-Length: %lu\r\n\r\n",
              port, tok, (unsigned long)(BGM4_IPC_MAX_BODY_BYTES + 1U));
     raw_http(port, req, resp, sizeof(resp));
     assert(parse_status_code(resp) == 413);
+
+    /* 5b. Exactly 2 MiB valid POST /api/v1/config body frees body before response allocation */
+    {
+        size_t full_len = BGM4_IPC_MAX_BODY_BYTES;
+        char hdr[512];
+        int hlen = snprintf(hdr, sizeof(hdr),
+                            "POST /api/v1/config HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n"
+                            "X-BGM4-Token: %s\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+                            port, tok, full_len);
+        assert(hlen > 0);
+        char *big_req = (char *)malloc((size_t)hlen + full_len + 1U);
+        assert(big_req != NULL);
+        memcpy(big_req, hdr, (size_t)hlen);
+        memset(big_req + hlen, ' ', full_len);
+        memcpy(big_req + hlen, "{}", 2);
+        big_req[(size_t)hlen + full_len] = '\0';
+        raw_http(port, big_req, resp, sizeof(resp));
+        free(big_req);
+        assert(parse_status_code(resp) == 200);
+    }
+
+    /* 5c. Concurrent 2 MiB partial body saturates combined budget -> peer slot reset fail-closed */
+    {
+        int hold_fd = socket(AF_INET, SOCK_STREAM, 0);
+        assert(hold_fd >= 0);
+        struct sockaddr_in sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sin_family = AF_INET;
+        sa.sin_port = htons(port);
+        sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        assert(connect(hold_fd, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+        char hreq[512];
+        int hlen = snprintf(hreq, sizeof(hreq),
+                            "POST /api/v1/config HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n"
+                            "X-BGM4-Token: %s\r\nContent-Length: %lu\r\n\r\n{",
+                            port, tok, (unsigned long)BGM4_IPC_MAX_BODY_BYTES);
+        assert(hlen > 0);
+        send_all(hold_fd, hreq, (size_t)hlen);
+        struct timespec bts = { 0, 10000000L };
+        snprintf(req, sizeof(req),
+                 "GET /api/v1/state HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n"
+                 "X-BGM4-Token: %s\r\nConnection: close\r\n\r\n", port, tok);
+        uint64_t sat_dl = monotonic_ms_test() + 1000ULL;
+        do {
+            raw_http(port, req, resp, sizeof(resp));
+            if (resp[0] == '\0') break;
+            nanosleep(&bts, NULL);
+        } while (monotonic_ms_test() < sat_dl);
+        assert(resp[0] == '\0');
+
+        close(hold_fd);
+        snprintf(req, sizeof(req),
+                 "GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n"
+                 "Connection: close\r\n\r\n", port);
+        uint64_t rec_dl = monotonic_ms_test() + 1000ULL;
+        do {
+            raw_http(port, req, resp, sizeof(resp));
+            if (parse_status_code(resp) == 200) break;
+            nanosleep(&bts, NULL);
+        } while (monotonic_ms_test() < rec_dl);
+        assert(parse_status_code(resp) == 200);
+    }
 
     /* 6. Path traversal in /api/v1/cache/notify rejected (400) */
     const char *bad_body = "{\"track_id\":\"x\",\"local_path\":\"/etc/passwd\",\"size_bytes\":1}";
@@ -505,6 +614,24 @@ int main(void) {
     assert(offline_dl_download_one_sync(dl, &tr, out_local, sizeof(out_local)) == 0);
     assert(access(out_local, F_OK) == 0);
     assert(offline_dl_sweep_stale_parts(bgm4_path_cache()) == 0);
+
+    /* 8a2. Distinct IDs that sanitize identically ("a/b" vs "a:b") get unique hashed filenames */
+    {
+        bgm4_track_t c1, c2;
+        char p1[BGM4_MAX_PATH_LEN], p2[BGM4_MAX_PATH_LEN];
+        memset(&c1, 0, sizeof(c1));
+        memset(&c2, 0, sizeof(c2));
+        c1.source = c2.source = BGM4_SOURCE_SUBSONIC;
+        c1.codec = c2.codec = BGM4_CODEC_MP3;
+        strcpy(c1.id, "a/b");
+        strcpy(c2.id, "a:b");
+        strcpy(c1.url, "https://dl.example/ab1.mp3");
+        strcpy(c2.url, "https://dl.example/ab2.mp3");
+        assert(offline_dl_download_one_sync(dl, &c1, p1, sizeof(p1)) == 0);
+        assert(offline_dl_download_one_sync(dl, &c2, p2, sizeof(p2)) == 0);
+        assert(strcmp(p1, p2) != 0);
+        assert(access(p1, F_OK) == 0 && access(p2, F_OK) == 0);
+    }
 
     /* 8b. Offline downloader rejects 0-byte, non-audio Content-Type, and HTTP 200 XML Subsonic errors */
     assert(mock_curl_add_route("empty.example", "HTTP/1.1 200 OK\r\n\r\n",

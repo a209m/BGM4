@@ -131,10 +131,18 @@ BGM4_GET_PATH(bgm4_path_usb0, g_usb0_root, BGM4_DEFAULT_USB0_ROOT)
 BGM4_GET_PATH(bgm4_path_usb1, g_usb1_root, BGM4_DEFAULT_USB1_ROOT)
 
 static int mkdir_ok(const char *path) {
-    if (mkdir(path, 0755) == 0 || errno == EEXIST) {
+    if (mkdir(path, 0755) == 0) {
         return 0;
     }
-    return -errno;
+    int err = errno;
+    if (err == EEXIST) {
+        struct stat st;
+        if (stat(path, &st) != 0) {
+            return -errno;
+        }
+        return S_ISDIR(st.st_mode) ? 0 : -ENOTDIR;
+    }
+    return -err;
 }
 
 int bgm4_ensure_dirs(void) {
@@ -187,10 +195,15 @@ int bgm4_path_is_allowed(const char *path) {
         }
         p++;
     }
-    char root[288], usb0[288], usb1[288];
+    char root[288], usb0[288], usb1[288], tok[288], cfg[288];
     if (bgm4_path_get_root(root, sizeof(root)) != 0 ||
         bgm4_path_get_usb0(usb0, sizeof(usb0)) != 0 ||
-        bgm4_path_get_usb1(usb1, sizeof(usb1)) != 0) {
+        bgm4_path_get_usb1(usb1, sizeof(usb1)) != 0 ||
+        bgm4_path_get_token(tok, sizeof(tok)) != 0 ||
+        bgm4_path_get_config(cfg, sizeof(cfg)) != 0) {
+        return 0;
+    }
+    if (has_prefix_segment(path, tok) || has_prefix_segment(path, cfg)) {
         return 0;
     }
     return has_prefix_segment(path, root) ||

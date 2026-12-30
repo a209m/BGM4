@@ -58,6 +58,7 @@ enum PadBtnIdx {
     PAD_BTN_R1,
     PAD_BTN_L2,
     PAD_BTN_R2,
+    PAD_BTN_L3,
     PAD_BTN_R3,
     PAD_BTN_OPTIONS,
     PAD_BTN_COUNT
@@ -171,6 +172,8 @@ static void pad_poll(PadState *ps, uint64_t now_ms, bgm4_input_t *out) {
     out->r2 |= pad_button_fires(ps, PAD_BTN_R2,
                                 (btn & ORBIS_PAD_BUTTON_R2) != 0 || data.analogButtons.r2 > 128,
                                 1, now_ms);
+    out->l3 |= pad_button_fires(ps, PAD_BTN_L3,
+                                (btn & ORBIS_PAD_BUTTON_L3) != 0, 0, now_ms);
     out->r3 |= pad_button_fires(ps, PAD_BTN_R3,
                                 (btn & ORBIS_PAD_BUTTON_R3) != 0, 0, now_ms);
     out->options |= pad_button_fires(ps, PAD_BTN_OPTIONS,
@@ -198,6 +201,7 @@ static void map_host_key(int sym, bgm4_input_t *out) {
         case SDLK_e:      out->r1 = 1; break;
         case SDLK_z:      out->l2 = 1; break;
         case SDLK_c:      out->r2 = 1; break;
+        case SDLK_p:      out->l3 = 1; break;
         case SDLK_b:      out->r3 = 1; break;
         case SDLK_SPACE:  out->options = 1; break;
         default:          break;
@@ -279,13 +283,17 @@ int main(int argc, char **argv) {
     auto ui = std::unique_ptr<bgm4_ui_state_t>(new (std::nothrow) bgm4_ui_state_t());
     if (!ui) {
         bgm4_log(BGM4_LOG_ERROR, "Failed to allocate UI state");
+        int dl_timed_out = 0;
         if (dl) {
             offline_dl_stop(dl);
+            dl_timed_out = offline_dl_timed_out(dl);
             offline_dl_destroy(dl);
         }
         if (cli) {
             ipc_client_stop(cli);
-            ipc_client_destroy(cli);
+            if (!dl_timed_out) {
+                ipc_client_destroy(cli);
+            }
         }
         ImGui_ImplSDLRenderer2_Shutdown();
         ImGui_ImplSDL2_Shutdown();
@@ -313,6 +321,7 @@ int main(int argc, char **argv) {
 #endif
 
     int running = 1;
+    int in_background = 0;
     uint64_t last_active_ms = SDL_GetTicks64();
 
     while (running) {
@@ -323,13 +332,30 @@ int main(int argc, char **argv) {
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
             ImGui_ImplSDL2_ProcessEvent(&ev);
-            if (ev.type == SDL_QUIT) {
+            if (ev.type == SDL_QUIT || ev.type == SDL_APP_TERMINATING) {
                 running = 0;
+            } else if (ev.type == SDL_APP_WILLENTERBACKGROUND) {
+                in_background = 1;
+                if (cli && ui->config_dirty) {
+                    (void)bgm4_ui_flush_config_sync(ui.get(), cli);
+                }
+            } else if (ev.type == SDL_APP_DIDENTERFOREGROUND) {
+                in_background = 0;
+                last_active_ms = frame_start;
+                ui->dirty = 1;
 #ifndef __ORBIS__
             } else if (ev.type == SDL_KEYDOWN) {
                 map_host_key(ev.key.keysym.sym, &input);
 #endif
             }
+        }
+
+        if (!running) {
+            break;
+        }
+        if (in_background) {
+            SDL_Delay(kFrameIdleMs);
+            continue;
         }
 
 #ifdef __ORBIS__
@@ -344,6 +370,10 @@ int main(int argc, char **argv) {
 
         ImGui_ImplSDLRenderer2_NewFrame();
         ImGui_ImplSDL2_NewFrame();
+        ImGuiIO &frame_io = ImGui::GetIO();
+        frame_io.DisplaySize = ImVec2(static_cast<float>(BGM4_UI_WIDTH),
+                                      static_cast<float>(BGM4_UI_HEIGHT));
+        frame_io.DisplayFramebufferScale = ImVec2(1.0f, 1.0f);
         ImGui::NewFrame();
 
         bgm4_ui_render(ui.get());
@@ -373,13 +403,21 @@ int main(int argc, char **argv) {
     }
 #endif
 
+    if (cli && ui->config_dirty) {
+        (void)bgm4_ui_flush_config_sync(ui.get(), cli);
+    }
+
+    int dl_timed_out = 0;
     if (dl) {
         offline_dl_stop(dl);
+        dl_timed_out = offline_dl_timed_out(dl);
         offline_dl_destroy(dl);
     }
     if (cli) {
         ipc_client_stop(cli);
-        ipc_client_destroy(cli);
+        if (!dl_timed_out) {
+            ipc_client_destroy(cli);
+        }
     }
 
     ImGui_ImplSDLRenderer2_Shutdown();

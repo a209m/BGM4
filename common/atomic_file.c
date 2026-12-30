@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef O_NOFOLLOW
@@ -67,8 +68,18 @@ int bgm4_atomic_write_file(const char *path, const void *data, size_t len, mode_
     int fd = -1;
     for (int attempt = 0; attempt < 64; attempt++) {
         uint64_t seq = atomic_fetch_add_explicit(&g_tmp_seq, 1ULL, memory_order_relaxed) + 1ULL;
-        int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld.%llu",
-                         path, (long)getpid(), (unsigned long long)seq);
+        struct timespec ts = {0, 0};
+        (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+        uint64_t z = ((uint64_t)ts.tv_sec << 32) ^ (uint64_t)ts.tv_nsec ^
+                     (uint64_t)getpid() ^ (uint64_t)(uintptr_t)path ^ seq;
+        z += 0x9E3779B97F4A7C15ULL;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        z ^= (z >> 31);
+        uint32_t suffix = (uint32_t)(z ^ (z >> 32));
+        int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld.%llu.%08x",
+                         path, (long)getpid(), (unsigned long long)seq,
+                         (unsigned int)suffix);
         if (n < 0 || (size_t)n >= sizeof(tmp_path)) {
             return -ENAMETOOLONG;
         }

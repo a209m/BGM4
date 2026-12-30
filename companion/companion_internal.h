@@ -61,6 +61,7 @@ typedef struct {
     _Atomic int eof;
     _Atomic int aborted;
     _Atomic uint32_t epoch;
+    _Atomic uint32_t seek_fallback_epoch;
     _Atomic int codec_hint; /* bgm4_audio_codec_t */
     _Atomic uint64_t total_bytes_pushed;
     _Atomic int curl_paused_waiting;
@@ -130,6 +131,8 @@ int queue_state_export_queue_http(bgm4_queue_state_t *qs,
                                   int *out_used_flex);
 int queue_state_get_config(bgm4_queue_state_t *qs, bgm4_config_t *out, int include_password);
 int queue_state_update_config(bgm4_queue_state_t *qs, const bgm4_config_t *cfg, int update_pass);
+void queue_state_bulk_lock(bgm4_queue_state_t *qs);
+void queue_state_bulk_unlock(bgm4_queue_state_t *qs);
 
 /* ---- music_core_bridge.c ---- */
 bgm4_music_core_t *music_core_create(void);
@@ -140,6 +143,7 @@ void music_core_notify_metadata(bgm4_music_core_t *mc, const bgm4_playback_state
 int music_core_poll_event(bgm4_music_core_t *mc, bgm4_panel_event_t *out, int timeout_ms);
 void music_core_inject_event(bgm4_music_core_t *mc, bgm4_panel_event_type_t type, int value);
 void music_core_wake(bgm4_music_core_t *mc);
+void music_core_set_signal_fd(bgm4_music_core_t *mc, int fd);
 int music_core_bgm_open(bgm4_music_core_t *mc);
 int music_core_bgm_write(bgm4_music_core_t *mc, const int16_t *pcm, uint32_t frames);
 void music_core_bgm_close(bgm4_music_core_t *mc);
@@ -234,6 +238,8 @@ int bgm4_daemon_start(bgm4_daemon_ctx_t *ctx);
 void bgm4_daemon_request_terminate(bgm4_daemon_ctx_t *ctx);
 int bgm4_daemon_stop(bgm4_daemon_ctx_t *ctx, uint32_t timeout_ms);
 void bgm4_daemon_destroy(bgm4_daemon_ctx_t *ctx);
+void bgm4_daemon_on_suspend(bgm4_daemon_ctx_t *ctx);
+void bgm4_daemon_on_resume(bgm4_daemon_ctx_t *ctx);
 
 /* Coordinator helpers used by ipc_server / audio_engine / net_loader. */
 bgm4_queue_state_t *bgm4_daemon_queue(bgm4_daemon_ctx_t *ctx);

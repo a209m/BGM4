@@ -36,6 +36,7 @@
 typedef struct {
     char route[128];
     char *body;
+    uint64_t config_post_seq;
 } cli_cmd_t;
 
 struct bgm4_ipc_client {
@@ -59,6 +60,9 @@ struct bgm4_ipc_client {
     _Atomic uint64_t queue_data_rev;
     _Atomic uint64_t library_data_rev;
     _Atomic uint64_t config_data_rev;
+    _Atomic uint64_t config_post_enq_rev;
+    _Atomic uint64_t config_post_done_rev;
+    _Atomic uint64_t config_post_ack_rev;
     char last_boot_id[BGM4_MAX_STR_LEN];
     int force_queue_sync;
 
@@ -166,7 +170,12 @@ static int set_nonblock_cloexec(int fd) {
 }
 
 static void wake_worker(bgm4_ipc_client_t *cli) {
-    write_pipe_byte(cli->wake_pipe[1]);
+    pthread_mutex_lock(&cli->sync_mu);
+    if (cli->wake_pipe[1] >= 0 &&
+        !atomic_load_explicit(&cli->stop_requested, memory_order_acquire)) {
+        write_pipe_byte(cli->wake_pipe[1]);
+    }
+    pthread_mutex_unlock(&cli->sync_mu);
 }
 
 static void drain_wake_pipe(int fd) {
@@ -976,6 +985,7 @@ static int sync_internal(bgm4_ipc_client_t *cli, int wake_fd) {
     }
 
     if (need_config) {
+        uint64_t post_done = atomic_load_explicit(&cli->config_post_done_rev, memory_order_acquire);
         resp = NULL;
         if (http_exchange_auth(cli, "GET", BGM4_ROUTE_CONFIG, NULL, wake_fd,
                                &status, &resp, &rlen) == 0 &&
@@ -987,6 +997,7 @@ static int sync_internal(bgm4_ipc_client_t *cli, int wake_fd) {
                 cli->has_config = 1;
                 (void)atomic_fetch_add_explicit(&cli->config_data_rev, 1ULL, memory_order_release);
                 pthread_mutex_unlock(&cli->mu);
+                atomic_store_explicit(&cli->config_post_ack_rev, post_done, memory_order_release);
                 atomic_store(&cli->config_dirty, 0);
             }
             free(tmp_cfg);
@@ -1047,6 +1058,10 @@ static int drain_commands(bgm4_ipc_client_t *cli) {
                                     cli->stop_pipe[0], &status, NULL, NULL);
         if (rc == 0 && status >= 200 && status < 300 &&
             strcmp(cmd.route, BGM4_ROUTE_CONFIG) == 0) {
+            if (cmd.config_post_seq > 0U) {
+                atomic_store_explicit(&cli->config_post_done_rev, cmd.config_post_seq,
+                                      memory_order_release);
+            }
             atomic_store(&cli->config_dirty, 1);
         }
         free(cmd.body);
@@ -1155,14 +1170,23 @@ bgm4_ipc_client_t *ipc_client_create(const char *host, uint16_t port) {
 
 int ipc_client_start(bgm4_ipc_client_t *cli) {
     if (!cli) return -EINVAL;
-    if (cli->thread_started) return 0;
-    if (pipe(cli->wake_pipe) != 0) return -errno;
+    pthread_mutex_lock(&cli->sync_mu);
+    if (cli->thread_started) {
+        pthread_mutex_unlock(&cli->sync_mu);
+        return 0;
+    }
+    if (pipe(cli->wake_pipe) != 0) {
+        int err = -errno;
+        pthread_mutex_unlock(&cli->sync_mu);
+        return err;
+    }
     if (set_nonblock_cloexec(cli->wake_pipe[0]) != 0 ||
         set_nonblock_cloexec(cli->wake_pipe[1]) != 0) {
         int err = -errno;
         close(cli->wake_pipe[0]);
         close(cli->wake_pipe[1]);
         cli->wake_pipe[0] = cli->wake_pipe[1] = -1;
+        pthread_mutex_unlock(&cli->sync_mu);
         return err;
     }
     if (pipe(cli->stop_pipe) != 0) {
@@ -1170,6 +1194,7 @@ int ipc_client_start(bgm4_ipc_client_t *cli) {
         close(cli->wake_pipe[0]);
         close(cli->wake_pipe[1]);
         cli->wake_pipe[0] = cli->wake_pipe[1] = -1;
+        pthread_mutex_unlock(&cli->sync_mu);
         return err;
     }
     if (set_nonblock_cloexec(cli->stop_pipe[0]) != 0 ||
@@ -1181,6 +1206,7 @@ int ipc_client_start(bgm4_ipc_client_t *cli) {
         close(cli->wake_pipe[1]);
         cli->stop_pipe[0] = cli->stop_pipe[1] = -1;
         cli->wake_pipe[0] = cli->wake_pipe[1] = -1;
+        pthread_mutex_unlock(&cli->sync_mu);
         return err;
     }
     atomic_store_explicit(&cli->stop_requested, 0, memory_order_release);
@@ -1193,9 +1219,11 @@ int ipc_client_start(bgm4_ipc_client_t *cli) {
         close(cli->wake_pipe[1]);
         cli->stop_pipe[0] = cli->stop_pipe[1] = -1;
         cli->wake_pipe[0] = cli->wake_pipe[1] = -1;
+        pthread_mutex_unlock(&cli->sync_mu);
         return rc;
     }
     cli->thread_started = 1;
+    pthread_mutex_unlock(&cli->sync_mu);
     return 0;
 }
 
@@ -1203,21 +1231,21 @@ void ipc_client_stop(bgm4_ipc_client_t *cli) {
     if (!cli) return;
     pthread_mutex_lock(&cli->sync_mu);
     atomic_store_explicit(&cli->stop_requested, 1, memory_order_release);
-    pthread_mutex_unlock(&cli->sync_mu);
-
     write_pipe_byte(cli->stop_pipe[1]);
     write_pipe_byte(cli->wake_pipe[1]);
-    if (cli->thread_started) {
-        (void)pthread_join(cli->thread, NULL);
-        cli->thread_started = 0;
+    int join_thread = cli->thread_started;
+    pthread_t th = cli->thread;
+    cli->thread_started = 0;
+    pthread_mutex_unlock(&cli->sync_mu);
+
+    if (join_thread) {
+        (void)pthread_join(th, NULL);
     }
 
     pthread_mutex_lock(&cli->sync_mu);
     while (cli->active_sync_calls > 0) {
         pthread_cond_wait(&cli->sync_cv, &cli->sync_mu);
     }
-    pthread_mutex_unlock(&cli->sync_mu);
-
     if (cli->stop_pipe[0] >= 0) {
         close(cli->stop_pipe[0]);
         cli->stop_pipe[0] = -1;
@@ -1234,6 +1262,7 @@ void ipc_client_stop(bgm4_ipc_client_t *cli) {
         close(cli->wake_pipe[1]);
         cli->wake_pipe[1] = -1;
     }
+    pthread_mutex_unlock(&cli->sync_mu);
 }
 
 void ipc_client_destroy(bgm4_ipc_client_t *cli) {
@@ -1326,6 +1355,16 @@ uint64_t ipc_client_get_config_rev(const bgm4_ipc_client_t *cli) {
     return atomic_load_explicit(&cli->config_data_rev, memory_order_acquire);
 }
 
+uint64_t ipc_client_get_config_post_enq_rev(const bgm4_ipc_client_t *cli) {
+    if (!cli) return 0;
+    return atomic_load_explicit(&cli->config_post_enq_rev, memory_order_acquire);
+}
+
+uint64_t ipc_client_get_config_post_ack_rev(const bgm4_ipc_client_t *cli) {
+    if (!cli) return 0;
+    return atomic_load_explicit(&cli->config_post_ack_rev, memory_order_acquire);
+}
+
 static char *maybe_inject_expected_track_id(bgm4_ipc_client_t *cli, const char *route,
                                             const char *json_body) {
     if (strcmp(route, BGM4_ROUTE_SEEK) != 0) return NULL;
@@ -1388,6 +1427,9 @@ int ipc_client_post_action(bgm4_ipc_client_t *cli, const char *route, const char
     cli_cmd_t *slot = &cli->cmds[cli->cmd_head];
     copy_str(slot->route, sizeof(slot->route), route);
     slot->body = copy;
+    slot->config_post_seq = (strcmp(route, BGM4_ROUTE_CONFIG) == 0)
+        ? (atomic_fetch_add_explicit(&cli->config_post_enq_rev, 1ULL, memory_order_acq_rel) + 1ULL)
+        : 0ULL;
     cli->cmd_head = (cli->cmd_head + 1U) % CLI_CMD_RING_CAP;
     cli->cmd_count++;
     pthread_mutex_unlock(&cli->mu);

@@ -70,13 +70,26 @@ rm -rf "${STAGE_DIR}" "${WORK_DIR}"
 mkdir -p "${STAGE_DIR}/sce_sys" "${WORK_DIR}"
 cp "${ICON0_PATH}" "${STAGE_DIR}/sce_sys/icon0.png"
 
-FSELF_HELP="$("${CREATE_FSELF}" --help 2>&1 || true)"
+SYSTEM_VER_HEX="$(python3 -c 'import json,sys; print("0x%08x" % (int(json.load(open(sys.argv[1]))["SYSTEM_VER"]) & 0xFFFFFFFF))' "${SFO_JSON}")"
+FSELF_FWVERSION="${FSELF_FWVERSION:-${SYSTEM_VER_HEX}}"
+if [[ "${FSELF_FWVERSION,,}" != "${SYSTEM_VER_HEX,,}" ]]; then
+    echo "WARNING: FSELF_FWVERSION (${FSELF_FWVERSION}) differs from param.sfo SYSTEM_VER (${SYSTEM_VER_HEX})." >&2
+fi
+
+FSELF_APPVERSION="${FSELF_APPVERSION:-0x00010000}"
+
+FSELF_HELP="$("${CREATE_FSELF}" -h 2>&1 || true)"
+FSELF_HELP+=$'\n'"$("${CREATE_FSELF}" --help 2>&1 || true)"
 FSELF_EXTRA_ARGS=()
 if [[ "${FSELF_HELP}" == *"--fwversion"* ]]; then
-    FSELF_EXTRA_ARGS+=(--fwversion "${FSELF_FWVERSION:-0x09000000}")
+    FSELF_EXTRA_ARGS+=(--fwversion "${FSELF_FWVERSION}")
+elif grep -Eq '(^|[[:space:]])-fwversion([[:space:]=]|$)' <<< "${FSELF_HELP}"; then
+    FSELF_EXTRA_ARGS+=(-fwversion "${FSELF_FWVERSION}")
 fi
 if [[ "${FSELF_HELP}" == *"--appversion"* ]]; then
-    FSELF_EXTRA_ARGS+=(--appversion "${FSELF_APPVERSION:-0x00010000}")
+    FSELF_EXTRA_ARGS+=(--appversion "${FSELF_APPVERSION}")
+elif grep -Eq '(^|[[:space:]])-appversion([[:space:]=]|$)' <<< "${FSELF_HELP}"; then
+    FSELF_EXTRA_ARGS+=(-appversion "${FSELF_APPVERSION}")
 fi
 
 # Convert both companion (eboot2.elf) and UI app (eboot.elf) into signed FSELFs.

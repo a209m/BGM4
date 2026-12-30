@@ -3,10 +3,13 @@
 #include "companion/companion_internal.h"
 
 #include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #ifdef __ORBIS__
 #include <orbis/AudioOut.h>
@@ -131,6 +134,8 @@ struct bgm4_music_core {
     uint32_t tail;
     uint32_t count;
     int wake_pending;
+    int wake_pipe[2]; /* Owned self-pipe (O_NONBLOCK | FD_CLOEXEC) for pollable wake. */
+    int signal_fd;    /* Non-owned signal self-pipe read end, guarded by mu. */
     _Atomic int terminate_pending;
     _Atomic int ready;
     _Atomic int bgm_banned;
@@ -157,6 +162,92 @@ struct bgm4_music_core {
     orbis_mc_nid_4VoG2aG23vk_fn fn_nid_4VoG2aG23vk;
 #endif
 };
+
+static int set_nonblock_cloexec(int fd) {
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) {
+        return -1;
+    }
+    int fdl = fcntl(fd, F_GETFD, 0);
+    if (fdl < 0 || fcntl(fd, F_SETFD, fdl | FD_CLOEXEC) < 0) {
+        return -1;
+    }
+    return 0;
+}
+
+static void write_wake_byte(int fd) {
+    if (fd < 0) {
+        return;
+    }
+    unsigned char b = 1;
+    ssize_t r = write(fd, &b, 1);
+    (void)r;
+}
+
+static void drain_pipe_fd(int fd) {
+    if (fd < 0) {
+        return;
+    }
+    unsigned char buf[64];
+    for (;;) {
+        ssize_t r = read(fd, buf, sizeof(buf));
+        if (r > 0) {
+            continue;
+        }
+        if (r < 0 && errno == EINTR) {
+            continue;
+        }
+        break;
+    }
+}
+
+static void drain_signal_fd(int fd) {
+    if (fd < 0) {
+        return;
+    }
+    unsigned char buf[64];
+    struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+    while (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
+        ssize_t r = read(fd, buf, sizeof(buf));
+        if (r > 0) {
+            pfd.revents = 0;
+            continue;
+        }
+        if (r < 0 && errno == EINTR) {
+            pfd.revents = 0;
+            continue;
+        }
+        break;
+    }
+}
+
+static uint64_t mc_monotonic_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+/* Returns 1 on POLLIN (drained), -1 on POLLHUP|POLLERR|POLLNVAL without POLLIN, 0 otherwise. */
+static int poll_signal_fd_nonblock(int sfd) {
+    if (sfd < 0) {
+        return 0;
+    }
+    struct pollfd pfd;
+    pfd.fd = sfd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    int prc = poll(&pfd, 1, 0);
+    if (prc > 0) {
+        if (pfd.revents & POLLIN) {
+            drain_signal_fd(sfd);
+            return 1;
+        }
+        if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
+            return -1;
+        }
+    }
+    return 0;
+}
 
 static bgm4_panel_event_type_t map_core_event_to_panel(int32_t event_id) {
     switch (event_id) {
@@ -333,6 +424,9 @@ bgm4_music_core_t *music_core_create(void) {
     if (!mc) {
         return NULL;
     }
+    mc->wake_pipe[0] = -1;
+    mc->wake_pipe[1] = -1;
+    mc->signal_fd = -1;
     atomic_init(&mc->terminate_pending, 0);
     atomic_init(&mc->ready, 0);
     atomic_init(&mc->bgm_banned, 0);
@@ -366,6 +460,18 @@ bgm4_music_core_t *music_core_create(void) {
         pthread_mutex_destroy(&mc->mu);
         free(mc);
         return NULL;
+    }
+    if (pipe(mc->wake_pipe) == 0) {
+        if (set_nonblock_cloexec(mc->wake_pipe[0]) != 0 ||
+            set_nonblock_cloexec(mc->wake_pipe[1]) != 0) {
+            close(mc->wake_pipe[0]);
+            close(mc->wake_pipe[1]);
+            mc->wake_pipe[0] = -1;
+            mc->wake_pipe[1] = -1;
+        }
+    } else {
+        mc->wake_pipe[0] = -1;
+        mc->wake_pipe[1] = -1;
     }
 
 #ifdef __ORBIS__
@@ -481,6 +587,14 @@ void music_core_destroy(bgm4_music_core_t *mc) {
         (void)sceSysmoduleUnloadModuleInternal(BGM4_SYSMODULE_CUSTOM_MUSIC_CORE);
     }
 #endif
+    if (mc->wake_pipe[0] >= 0) {
+        close(mc->wake_pipe[0]);
+        mc->wake_pipe[0] = -1;
+    }
+    if (mc->wake_pipe[1] >= 0) {
+        close(mc->wake_pipe[1]);
+        mc->wake_pipe[1] = -1;
+    }
     pthread_cond_destroy(&mc->cv);
     pthread_mutex_destroy(&mc->sdk_mu);
     pthread_mutex_destroy(&mc->audio_mu);
@@ -551,6 +665,7 @@ void music_core_inject_event(bgm4_music_core_t *mc, bgm4_panel_event_type_t type
     if (type == BGM4_PANEL_EVENT_TERMINATE) {
         atomic_store_explicit(&mc->terminate_pending, 1, memory_order_release);
         pthread_cond_broadcast(&mc->cv);
+        write_wake_byte(mc->wake_pipe[1]);
         pthread_mutex_unlock(&mc->mu);
         return;
     }
@@ -564,6 +679,7 @@ void music_core_inject_event(bgm4_music_core_t *mc, bgm4_panel_event_type_t type
     mc->head = (mc->head + 1U) % BGM4_PANEL_EVENT_CAP;
     mc->count++;
     pthread_cond_signal(&mc->cv);
+    write_wake_byte(mc->wake_pipe[1]);
     pthread_mutex_unlock(&mc->mu);
 }
 
@@ -574,6 +690,18 @@ void music_core_wake(bgm4_music_core_t *mc) {
     pthread_mutex_lock(&mc->mu);
     mc->wake_pending = 1;
     pthread_cond_broadcast(&mc->cv);
+    write_wake_byte(mc->wake_pipe[1]);
+    pthread_mutex_unlock(&mc->mu);
+}
+
+void music_core_set_signal_fd(bgm4_music_core_t *mc, int fd) {
+    if (!mc) {
+        return;
+    }
+    pthread_mutex_lock(&mc->mu);
+    mc->signal_fd = fd;
+    pthread_cond_broadcast(&mc->cv);
+    write_wake_byte(mc->wake_pipe[1]);
     pthread_mutex_unlock(&mc->mu);
 }
 
@@ -588,10 +716,101 @@ int music_core_poll_event(bgm4_music_core_t *mc, bgm4_panel_event_t *out, int ti
     music_core_poll_buttons_stub(mc);
 
     pthread_mutex_lock(&mc->mu);
+    if (mc->signal_fd >= 0 &&
+        !atomic_load_explicit(&mc->terminate_pending, memory_order_acquire) &&
+        (timeout_ms == 0 || mc->count > 0 || mc->wake_pending || mc->wake_pipe[0] < 0)) {
+        int sfd = mc->signal_fd;
+        pthread_mutex_unlock(&mc->mu);
+        int sr = poll_signal_fd_nonblock(sfd);
+        pthread_mutex_lock(&mc->mu);
+        if (sr > 0) {
+            atomic_store_explicit(&mc->terminate_pending, 1, memory_order_release);
+        } else if (sr < 0 && mc->signal_fd == sfd) {
+            mc->signal_fd = -1;
+        }
+    }
+
     if (mc->count == 0 && !mc->wake_pending &&
         !atomic_load_explicit(&mc->terminate_pending, memory_order_acquire) &&
         timeout_ms != 0) {
-        if (timeout_ms < 0) {
+        if (mc->wake_pipe[0] >= 0) {
+            uint64_t deadline = (timeout_ms > 0)
+                                    ? (mc_monotonic_ms() + (uint64_t)timeout_ms)
+                                    : 0ULL;
+            while (mc->count == 0 && !mc->wake_pending &&
+                   !atomic_load_explicit(&mc->terminate_pending, memory_order_acquire)) {
+                int wfd = mc->wake_pipe[0];
+                int sfd = mc->signal_fd;
+                pthread_mutex_unlock(&mc->mu);
+
+                int wait_ms = -1;
+                if (timeout_ms > 0) {
+                    uint64_t now = mc_monotonic_ms();
+                    if (now >= deadline) {
+                        pthread_mutex_lock(&mc->mu);
+                        break;
+                    }
+                    wait_ms = (int)(deadline - now);
+                }
+
+                struct pollfd pfds[2];
+                nfds_t nfds = 0;
+                pfds[nfds].fd = wfd;
+                pfds[nfds].events = POLLIN;
+                pfds[nfds].revents = 0;
+                nfds++;
+                if (sfd >= 0) {
+                    pfds[nfds].fd = sfd;
+                    pfds[nfds].events = POLLIN;
+                    pfds[nfds].revents = 0;
+                    nfds++;
+                }
+
+                int prc = poll(pfds, nfds, wait_ms);
+                if (prc < 0) {
+                    int err = errno;
+                    pthread_mutex_lock(&mc->mu);
+                    if (err == EINTR) {
+                        continue;
+                    }
+                    break;
+                }
+                if (prc == 0) {
+                    pthread_mutex_lock(&mc->mu);
+                    break;
+                }
+
+                int wake_err = 0;
+                if (pfds[0].revents & POLLIN) {
+                    drain_pipe_fd(wfd);
+                } else if (pfds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) {
+                    wake_err = 1;
+                }
+
+                int sig_hit = 0;
+                int sig_err = 0;
+                if (nfds == 2) {
+                    if (pfds[1].revents & POLLIN) {
+                        drain_signal_fd(sfd);
+                        sig_hit = 1;
+                    } else if (pfds[1].revents & (POLLHUP | POLLERR | POLLNVAL)) {
+                        sig_err = 1;
+                    }
+                }
+
+                pthread_mutex_lock(&mc->mu);
+                if (sig_hit) {
+                    atomic_store_explicit(&mc->terminate_pending, 1, memory_order_release);
+                    break;
+                }
+                if (sig_err && mc->signal_fd == sfd) {
+                    mc->signal_fd = -1;
+                }
+                if (wake_err) {
+                    break;
+                }
+            }
+        } else if (timeout_ms < 0) {
             while (mc->count == 0 && !mc->wake_pending &&
                    !atomic_load_explicit(&mc->terminate_pending, memory_order_acquire)) {
                 pthread_cond_wait(&mc->cv, &mc->mu);
@@ -715,13 +934,16 @@ int music_core_bgm_write(bgm4_music_core_t *mc, const int16_t *pcm, uint32_t fra
 
 #ifdef BGM4_ENABLE_VERIFIED_MUSIC_CORE_ABI
         if (use_mc) {
+            orbis_mc_bgm_output_fn out_fn = NULL;
             pthread_mutex_lock(&mc->sdk_mu);
             if (atomic_load(&mc->ready) && mc->mc_initialized &&
                 mc->bgm_using_music_core && mc->mc_bgm_started && mc->fn_bgm_output) {
-                rc = mc->fn_bgm_output(out_ptr, BGM4_AUDIO_GRAIN_FRAMES);
-                pthread_mutex_unlock(&mc->sdk_mu);
+                out_fn = mc->fn_bgm_output;
+            }
+            pthread_mutex_unlock(&mc->sdk_mu);
+            if (out_fn) {
+                rc = out_fn(out_ptr, BGM4_AUDIO_GRAIN_FRAMES);
             } else {
-                pthread_mutex_unlock(&mc->sdk_mu);
                 use_mc = 0;
                 if (mc->audio_out_handle < 0) {
                     rc = -ENODEV;
@@ -735,6 +957,32 @@ int music_core_bgm_write(bgm4_music_core_t *mc, const int16_t *pcm, uint32_t fra
             rc = sceAudioOutOutput(mc->audio_out_handle, out_ptr);
         }
         if (rc < 0) {
+            if (use_mc) {
+#ifdef BGM4_ENABLE_VERIFIED_MUSIC_CORE_ABI
+                /* audio_mu serializes open/write/close, and music_core_destroy()
+                 * closes BGM before calling fn_terminate(); guard started state
+                 * under sdk_mu so stop/close run at most once. */
+                orbis_mc_bgm_stop_fn stop_fn = NULL;
+                orbis_mc_bgm_close_fn close_fn = NULL;
+                pthread_mutex_lock(&mc->sdk_mu);
+                if (mc->mc_bgm_started) {
+                    stop_fn = mc->fn_bgm_stop;
+                    close_fn = mc->fn_bgm_close;
+                    mc->mc_bgm_started = 0;
+                }
+                mc->bgm_using_music_core = 0;
+                pthread_mutex_unlock(&mc->sdk_mu);
+                if (stop_fn) {
+                    (void)stop_fn();
+                }
+                if (close_fn) {
+                    (void)close_fn();
+                }
+#endif
+            } else if (mc->audio_out_handle >= 0) {
+                (void)sceAudioOutClose(mc->audio_out_handle);
+                mc->audio_out_handle = -1;
+            }
             break;
         }
         rc = 0;

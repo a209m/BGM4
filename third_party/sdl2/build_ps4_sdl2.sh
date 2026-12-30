@@ -12,6 +12,15 @@ if [[ -z "${OO_PS4_TOOLCHAIN:-}" || ! -d "${OO_PS4_TOOLCHAIN}" ]]; then
     exit 1
 fi
 
+if [[ ! -f "${OO_PS4_TOOLCHAIN}/link.x" ]]; then
+    echo "ERROR: Required OpenOrbis linker script missing: ${OO_PS4_TOOLCHAIN}/link.x" >&2
+    exit 1
+fi
+if [[ ! -f "${OO_PS4_TOOLCHAIN}/lib/crt1.o" ]]; then
+    echo "ERROR: Required OpenOrbis startup object missing: ${OO_PS4_TOOLCHAIN}/lib/crt1.o" >&2
+    exit 1
+fi
+
 CC="${CC:-clang}"
 AR="${AR:-llvm-ar}"
 RANLIB="${RANLIB:-llvm-ranlib}"
@@ -23,13 +32,31 @@ PKG_CONFIG=false
 PKG_CONFIG_LIBDIR=""
 export LD NM STRIP OBJDUMP PKG_CONFIG PKG_CONFIG_LIBDIR
 
-ORBIS_CFLAGS="-target x86_64-pc-freebsd12-elf -march=btver2 -fPIC -fno-plt -ffunction-sections -fdata-sections -funwind-tables -D__ORBIS__ -DBGM4_PS4=1 -O2 -isysroot ${OO_PS4_TOOLCHAIN} -isystem ${OO_PS4_TOOLCHAIN}/include"
+ORBIS_CFLAGS=(
+    -target x86_64-pc-freebsd12-elf
+    -march=btver2
+    -fPIC -fno-plt -ffunction-sections -fdata-sections -funwind-tables
+    -D__ORBIS__ -DBGM4_PS4=1 -O2
+    -isysroot "${OO_PS4_TOOLCHAIN}"
+    -isystem "${OO_PS4_TOOLCHAIN}/include"
+)
 # Safe to include -pie/-nostdlib/crt1.o because --disable-shared is enforced below.
-ORBIS_LDFLAGS="-target x86_64-pc-freebsd12-elf -fuse-ld=lld -L${OO_PS4_TOOLCHAIN}/lib -Wl,-z,max-page-size=0x4000 -Wl,-z,common-page-size=0x4000 -pie -nostdlib ${OO_PS4_TOOLCHAIN}/lib/crt1.o"
+ORBIS_LDFLAGS=(
+    -target x86_64-pc-freebsd12-elf
+    -fuse-ld=lld
+    "-L${OO_PS4_TOOLCHAIN}/lib"
+    -Wl,-z,max-page-size=0x4000 -Wl,-z,common-page-size=0x4000
+    "-T${OO_PS4_TOOLCHAIN}/link.x"
+    -pie -nostdlib
+    "${OO_PS4_TOOLCHAIN}/lib/crt1.o"
+)
+printf -v ORBIS_CFLAGS_STR '%q ' "${ORBIS_CFLAGS[@]}"
+ORBIS_CFLAGS_STR="${ORBIS_CFLAGS_STR% }"
+printf -v ORBIS_LDFLAGS_STR '%q ' "${ORBIS_LDFLAGS[@]}"
+ORBIS_LDFLAGS_STR="${ORBIS_LDFLAGS_STR% }"
 
 # Prefix ABI check: Orbis pthread_*attr_t must be exactly 8 bytes.
-# shellcheck disable=SC2086
-"${CC}" ${ORBIS_CFLAGS} -c -x c - -o /dev/null <<'EOF'
+"${CC}" "${ORBIS_CFLAGS[@]}" -c -x c - -o /dev/null <<'EOF'
 #include <pthread.h>
 _Static_assert(sizeof(pthread_attr_t) == 8, "Orbis pthread_attr_t must be 8 bytes");
 _Static_assert(sizeof(pthread_mutexattr_t) == 8, "Orbis pthread_mutexattr_t must be 8 bytes");
@@ -57,6 +84,19 @@ if (major, minor, patch) < (2, 0, 19):
 print(f"Detected SDL2 {major}.{minor}.{patch}")
 PY
 
+if [[ -n "${SDL2_VIDEO_BACKEND_FLAG:-}" ]]; then
+    VIDEO_BACKEND_FLAG="${SDL2_VIDEO_BACKEND_FLAG}"
+elif grep -q -- "--enable-video-orbis" "${SDL2_SRC_DIR}/configure"; then
+    VIDEO_BACKEND_FLAG="--enable-video-orbis"
+elif grep -q -- "--enable-video-ps4" "${SDL2_SRC_DIR}/configure"; then
+    VIDEO_BACKEND_FLAG="--enable-video-ps4"
+else
+    echo "ERROR: ${SDL2_SRC_DIR}/configure does not expose --enable-video-orbis or --enable-video-ps4." >&2
+    echo "Use an OpenOrbis SDL2 fork exposing Orbis VideoOut (--enable-video-orbis / --enable-video-ps4), or set SDL2_VIDEO_BACKEND_FLAG explicitly." >&2
+    exit 1
+fi
+echo "Detected SDL2 PS4 video flag: ${VIDEO_BACKEND_FLAG}"
+
 rm -rf "${BUILD_DIR}"
 mkdir -p "${BUILD_DIR}" "${INSTALL_DIR}"
 
@@ -67,6 +107,7 @@ pushd "${BUILD_DIR}" >/dev/null
     --enable-static \
     --disable-shared \
     --enable-render \
+    "${VIDEO_BACKEND_FLAG}" \
     --disable-video-opengl \
     --disable-video-opengles \
     --disable-video-vulkan \
@@ -108,8 +149,8 @@ pushd "${BUILD_DIR}" >/dev/null
     OBJDUMP="${OBJDUMP}" \
     PKG_CONFIG="${PKG_CONFIG}" \
     PKG_CONFIG_LIBDIR="${PKG_CONFIG_LIBDIR}" \
-    CFLAGS="${ORBIS_CFLAGS}" \
-    LDFLAGS="${ORBIS_LDFLAGS}" \
+    CFLAGS="${ORBIS_CFLAGS_STR}" \
+    LDFLAGS="${ORBIS_LDFLAGS_STR}" \
     LIBS="-lc -lkernel"
 
 make -j"${JOBS}"

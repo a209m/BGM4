@@ -16,6 +16,9 @@ extern "C" {
 #define SDL_RENDERER_ACCELERATED 0x00000002u
 
 #define SDL_QUIT 0x100u
+#define SDL_APP_TERMINATING 0x101u
+#define SDL_APP_WILLENTERBACKGROUND 0x103u
+#define SDL_APP_DIDENTERFOREGROUND 0x106u
 #define SDL_KEYDOWN 0x300u
 #define SDL_KEYUP 0x301u
 #define SDL_WINDOWEVENT 0x200u
@@ -28,6 +31,7 @@ extern "C" {
 #define SDLK_LEFT 0x40000050
 #define SDLK_RIGHT 0x4000004F
 #define SDLK_q 'q'
+#define SDLK_p 'p'
 #define SDLK_e 'e'
 #define SDLK_r 'r'
 #define SDLK_c 'c'

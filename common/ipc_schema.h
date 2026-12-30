@@ -8,7 +8,7 @@ extern "C" {
 #endif
 
 #define BGM4_SCHEMA_VERSION       1
-#define BGM4_IPC_MAX_BODY_BYTES   (4U * 1024U * 1024U)
+#define BGM4_IPC_MAX_BODY_BYTES   (2U * 1024U * 1024U)
 #define BGM4_IPC_MAX_HEADER_BYTES 8192U
 #define BGM4_IPC_MAX_CLIENTS      8
 #define BGM4_IPC_READ_TIMEOUT_MS  5000

@@ -113,7 +113,7 @@ static void test_ui_rev_sync_regression() {
     assert(ipc_client_sync_once(cli) == 0);
     bgm4_ui_sync_from_clients(ui.get(), cli, nullptr);
     assert(ui->queue_count == 1 && std::strcmp(ui->queue[0].id, "t1") == 0);
-    assert(ui->synced_queue_rev == 1 && ui->has_synced_queue == 1);
+    assert(ui->synced_queue_rev == 1 && ui->synced_server_queue_rev == 2 && ui->has_synced_queue == 1);
 
     /* Unchanged rev keeps dirty==0 */
     ui->dirty = 0;
@@ -125,7 +125,57 @@ static void test_ui_rev_sync_regression() {
     assert(ipc_client_sync_once(cli) == 0);
     bgm4_ui_sync_from_clients(ui.get(), cli, nullptr);
     assert(ui->queue_count == 2 && std::strcmp(ui->queue[1].id, "t2") == 0);
-    assert(ui->synced_queue_rev == 2);
+    assert(ui->synced_queue_rev == 2 && ui->synced_server_queue_rev == 3);
+
+    /* Pending config generation stays dirty across unrelated GET /config rev bumps, cleared only after POST ACK */
+    ui->active_view = BGM4_VIEW_LIBRARY;
+    ui->config_dirty = 0;
+    ui->config_dirty_gen = 0;
+    ui->config_posted_gen = 0;
+    ui->config_ack_base_rev = 0;
+    ui->config_wait_ticks = 0;
+    bgm4_input_t lin{};
+    lin.l3 = 1;
+    assert(bgm4_ui_handle_input(ui.get(), &lin, cli, nullptr) == 1);
+    assert(ui->config.pinned_count == 1 && std::strcmp(ui->config.pinned[0].id, "usb0-local") == 0);
+    assert(ui->config_dirty == 1 && ui->config_posted_gen == ui->config_dirty_gen);
+    assert(ui->config_ack_base_rev == ipc_client_get_config_post_enq_rev(cli));
+    /* Unrelated GET /config refreshes config_data_rev but must NOT ack the queued POST */
+    uint64_t cfg_rev_before = ipc_client_get_config_rev(cli);
+    assert(ipc_client_sync_once(cli) == 0);
+    (void)cfg_rev_before;
+    assert(ipc_client_get_config_post_ack_rev(cli) < ui->config_ack_base_rev);
+    bgm4_ui_sync_from_clients(ui.get(), cli, nullptr);
+    assert(ui->config_dirty == 1);
+    assert(bgm4_ui_flush_config_sync(ui.get(), cli) == 0);
+    assert(ui->config_dirty == 0);
+
+    /* Triangle in Library with dl == nullptr shows unavailable toast, not queued */
+    ui->library_count = 1;
+    ui->selected_row = 0;
+    bgm4_input_t tin{};
+    tin.triangle = 1;
+    assert(bgm4_ui_handle_input(ui.get(), &tin, nullptr, nullptr) == 1);
+    assert(std::strcmp(ui->status_toast, "Downloader unavailable") == 0);
+
+    /* L3 again unpins USB0 Local */
+    assert(bgm4_ui_handle_input(ui.get(), &lin, nullptr, nullptr) == 1);
+    assert(ui->config.pinned_count == 0);
+
+    /* Failed offline_dl_enqueue does not show success toast */
+    bgm4_offline_dl_t *dl = offline_dl_create(nullptr);
+    assert(dl != nullptr);
+    ui->active_view = BGM4_VIEW_OFFLINE;
+    ui->library_count = 1;
+    std::strcpy(ui->library[0].id, "bad_local");
+    ui->library[0].source = BGM4_SOURCE_LOCAL;
+    ui->library[0].url[0] = '\0';
+    ui->selected_row = 0;
+    bgm4_input_t oin{};
+    oin.cross = 1;
+    assert(bgm4_ui_handle_input(ui.get(), &oin, nullptr, dl) == 1);
+    assert(std::strcmp(ui->status_toast, "Offline enqueue failed") == 0);
+    offline_dl_destroy(dl);
 
     ipc_client_destroy(cli);
     srv.stop.store(1);

@@ -18,7 +18,6 @@
 #include <orbis/libkernel.h>
 #endif
 
-#define BGM4_HEAP_MAGIC 0x42474D3448454150ULL
 #define BGM4_EXT_MAGIC  0x42474D3445585431ULL
 
 typedef struct {
@@ -29,10 +28,6 @@ typedef struct {
 typedef struct bgm4_block_hdr {
     size_t size; /* Usable payload bytes, aligned to 16. */
     int used;
-#ifndef __ORBIS__
-    uint64_t magic;
-    struct bgm4_block_hdr *prev;
-#endif
     struct bgm4_block_hdr *next;
 } bgm4_block_hdr_t;
 
@@ -45,12 +40,8 @@ static uint64_t g_heap_allocs = 0;
 static _Atomic uint64_t g_heap_used_atomic = 0;
 static _Atomic uint64_t g_ext_used = 0;
 static _Atomic uint64_t g_total_peak = 0;
-#ifdef __ORBIS__
 static void *g_flex_base = NULL;
 static bgm4_block_hdr_t *g_flex_head = NULL;
-#else
-static bgm4_block_hdr_t *g_host_head = NULL;
-#endif
 
 static void update_total_peak(void) {
     uint64_t total = atomic_load_explicit(&g_heap_used_atomic, memory_order_acquire) +
@@ -201,7 +192,6 @@ int bgm4_flex_heap_init(size_t budget_bytes) {
         pthread_mutex_unlock(&g_heap_mu);
         return 0;
     }
-#ifdef __ORBIS__
     if (budget_bytes > SIZE_MAX - 0x3FFFU) {
         pthread_mutex_unlock(&g_heap_mu);
         return -EOVERFLOW;
@@ -213,22 +203,27 @@ int bgm4_flex_heap_init(size_t budget_bytes) {
         return -EINVAL;
     }
     void *addr = NULL;
+#ifdef __ORBIS__
     int rc = sceKernelMapFlexibleMemory(&addr, aligned_budget,
                                         ORBIS_KERNEL_PROT_CPU_READ | ORBIS_KERNEL_PROT_CPU_WRITE, 0);
     if (rc != 0 || !addr) {
         pthread_mutex_unlock(&g_heap_mu);
         return rc != 0 ? rc : -ENOMEM;
     }
+#else
+    int rc = posix_memalign(&addr, 16U, aligned_budget);
+    if (rc != 0 || !addr) {
+        pthread_mutex_unlock(&g_heap_mu);
+        return rc != 0 ? -rc : -ENOMEM;
+    }
+    memset(addr, 0, aligned_budget);
+#endif
     g_flex_base = addr;
     g_flex_head = (bgm4_block_hdr_t *)addr;
     g_flex_head->size = aligned_budget - hdr_sz;
     g_flex_head->used = 0;
     g_flex_head->next = NULL;
     g_heap_budget = aligned_budget;
-#else
-    g_heap_budget = budget_bytes;
-    g_host_head = NULL;
-#endif
     g_heap_used = 0;
     g_heap_peak = 0;
     g_heap_allocs = 0;
@@ -241,25 +236,15 @@ int bgm4_flex_heap_init(size_t budget_bytes) {
 
 void bgm4_flex_heap_destroy(void) {
     pthread_mutex_lock(&g_heap_mu);
-#ifdef __ORBIS__
     if (g_flex_base) {
+#ifdef __ORBIS__
         sceKernelMunmap(g_flex_base, g_heap_budget);
+#else
+        free(g_flex_base);
+#endif
         g_flex_base = NULL;
         g_flex_head = NULL;
     }
-#else
-    bgm4_block_hdr_t *cur = g_host_head;
-    while (cur) {
-        bgm4_block_hdr_t *nxt = cur->next;
-        cur->magic = 0;
-        cur->used = 0;
-        cur->prev = NULL;
-        cur->next = NULL;
-        free(cur);
-        cur = nxt;
-    }
-    g_host_head = NULL;
-#endif
     g_heap_init = 0;
     g_heap_budget = 0;
     g_heap_used = 0;
@@ -282,7 +267,6 @@ void *bgm4_heap_alloc(size_t size) {
         pthread_mutex_unlock(&g_heap_mu);
         return NULL;
     }
-#ifdef __ORBIS__
     /* ponytail: first-fit flex-heap free list; swap to full dlmalloc bins if fragmentation shows. */
     bgm4_block_hdr_t *cur = g_flex_head;
     while (cur) {
@@ -309,35 +293,6 @@ void *bgm4_heap_alloc(size_t size) {
     }
     pthread_mutex_unlock(&g_heap_mu);
     return NULL;
-#else
-    if (g_heap_used > g_heap_budget || need > g_heap_budget - g_heap_used ||
-        need > SIZE_MAX - hdr_sz) {
-        pthread_mutex_unlock(&g_heap_mu);
-        return NULL;
-    }
-    unsigned char *raw = (unsigned char *)calloc(1, hdr_sz + need);
-    if (!raw) {
-        pthread_mutex_unlock(&g_heap_mu);
-        return NULL;
-    }
-    bgm4_block_hdr_t *hdr = (bgm4_block_hdr_t *)raw;
-    hdr->size = need;
-    hdr->used = 1;
-    hdr->magic = BGM4_HEAP_MAGIC;
-    hdr->prev = NULL;
-    hdr->next = g_host_head;
-    if (g_host_head) {
-        g_host_head->prev = hdr;
-    }
-    g_host_head = hdr;
-    g_heap_used += need;
-    if (g_heap_used > g_heap_peak) g_heap_peak = g_heap_used;
-    atomic_store_explicit(&g_heap_used_atomic, (uint64_t)g_heap_used, memory_order_release);
-    update_total_peak();
-    g_heap_allocs++;
-    pthread_mutex_unlock(&g_heap_mu);
-    return raw + hdr_sz;
-#endif
 }
 
 void *bgm4_heap_calloc(size_t count, size_t size) {
@@ -366,12 +321,7 @@ void bgm4_heap_free(void *ptr) {
     }
 
     pthread_mutex_lock(&g_heap_mu);
-    if (!g_heap_init) {
-        pthread_mutex_unlock(&g_heap_mu);
-        return;
-    }
-#ifdef __ORBIS__
-    if (!g_flex_base) {
+    if (!g_heap_init || !g_flex_base) {
         pthread_mutex_unlock(&g_heap_mu);
         return;
     }
@@ -408,40 +358,6 @@ void bgm4_heap_free(void *ptr) {
         cur = cur->next;
     }
     pthread_mutex_unlock(&g_heap_mu);
-#else
-    uintptr_t p = (uintptr_t)ptr;
-    bgm4_block_hdr_t *hdr = g_host_head;
-    while (hdr) {
-        if ((uintptr_t)hdr + hdr_sz == p) {
-            break;
-        }
-        hdr = hdr->next;
-    }
-    if (!hdr || hdr->magic != BGM4_HEAP_MAGIC || !hdr->used) {
-        pthread_mutex_unlock(&g_heap_mu);
-        return;
-    }
-    if (hdr->prev) {
-        hdr->prev->next = hdr->next;
-    } else {
-        g_host_head = hdr->next;
-    }
-    if (hdr->next) {
-        hdr->next->prev = hdr->prev;
-    }
-    hdr->magic = 0;
-    hdr->used = 0;
-    hdr->prev = NULL;
-    hdr->next = NULL;
-    if (g_heap_used >= hdr->size) {
-        g_heap_used -= hdr->size;
-    } else {
-        g_heap_used = 0;
-    }
-    atomic_store_explicit(&g_heap_used_atomic, (uint64_t)g_heap_used, memory_order_release);
-    pthread_mutex_unlock(&g_heap_mu);
-    free(hdr);
-#endif
 }
 
 void *bgm4_tracked_alloc(size_t size) {
@@ -500,24 +416,93 @@ void *bgm4_tracked_realloc(void *ptr, size_t size) {
         return NULL;
     }
     size_t hdr_sz = align16(sizeof(bgm4_ext_hdr_t));
-    if (hdr_sz == 0U) {
+    if (hdr_sz == 0U || hdr_sz >= BGM4_TRACKED_EXT_BUDGET ||
+        size > BGM4_TRACKED_EXT_BUDGET - hdr_sz) {
         return NULL;
     }
     bgm4_ext_hdr_t *hdr = (bgm4_ext_hdr_t *)((unsigned char *)ptr - hdr_sz);
     if (hdr->magic != BGM4_EXT_MAGIC) {
         return NULL;
     }
-    size_t old_payload = (hdr->size > hdr_sz) ? (hdr->size - hdr_sz) : 0U;
-    void *new_p = bgm4_tracked_alloc(size);
-    if (!new_p) {
-        return NULL;
+    size_t new_total = hdr_sz + size;
+    size_t old_total = hdr->size;
+    if (new_total == old_total) {
+        return ptr;
     }
-    size_t copy_len = (old_payload < size) ? old_payload : size;
-    if (copy_len > 0U) {
-        memcpy(new_p, ptr, copy_len);
+    size_t delta = 0U;
+    if (new_total > old_total) {
+        delta = new_total - old_total;
+        uint64_t cur = atomic_load_explicit(&g_ext_used, memory_order_acquire);
+        for (;;) {
+            if (cur > BGM4_TRACKED_EXT_BUDGET ||
+                (uint64_t)delta > (uint64_t)BGM4_TRACKED_EXT_BUDGET - cur) {
+                return NULL;
+            }
+            if (atomic_compare_exchange_weak_explicit(&g_ext_used, &cur,
+                                                      cur + (uint64_t)delta,
+                                                      memory_order_acq_rel,
+                                                      memory_order_acquire)) {
+                break;
+            }
+        }
     }
-    bgm4_tracked_free(ptr);
-    return new_p;
+    void *raw_v = NULL;
+    if (_Alignof(max_align_t) >= 16U) {
+        /* C11 ABI guarantees 16-byte alignment (x86-64 SysV / Orbis); old hdr stays valid on NULL. */
+        raw_v = realloc(hdr, new_total);
+        if (!raw_v) {
+            if (delta > 0U) {
+                uint64_t used = atomic_load_explicit(&g_ext_used, memory_order_acquire);
+                for (;;) {
+                    uint64_t next = (used >= (uint64_t)delta) ? (used - (uint64_t)delta) : 0U;
+                    if (atomic_compare_exchange_weak_explicit(&g_ext_used, &used, next,
+                                                              memory_order_acq_rel,
+                                                              memory_order_acquire)) {
+                        break;
+                    }
+                }
+            }
+            return NULL;
+        }
+    } else {
+        /* Preserve old hdr untouched on OOM when max_align_t < 16. */
+        if (posix_memalign(&raw_v, 16U, new_total) != 0 || !raw_v) {
+            if (delta > 0U) {
+                uint64_t used = atomic_load_explicit(&g_ext_used, memory_order_acquire);
+                for (;;) {
+                    uint64_t next = (used >= (uint64_t)delta) ? (used - (uint64_t)delta) : 0U;
+                    if (atomic_compare_exchange_weak_explicit(&g_ext_used, &used, next,
+                                                              memory_order_acq_rel,
+                                                              memory_order_acquire)) {
+                        break;
+                    }
+                }
+            }
+            return NULL;
+        }
+        size_t copy_total = (old_total < new_total) ? old_total : new_total;
+        memcpy(raw_v, hdr, copy_total);
+        hdr->magic = 0U;
+        free(hdr);
+    }
+    unsigned char *new_raw = (unsigned char *)raw_v;
+    bgm4_ext_hdr_t *new_hdr = (bgm4_ext_hdr_t *)new_raw;
+    new_hdr->size = new_total;
+    new_hdr->magic = BGM4_EXT_MAGIC;
+    if (new_total < old_total) {
+        uint64_t shrink = (uint64_t)(old_total - new_total);
+        uint64_t used = atomic_load_explicit(&g_ext_used, memory_order_acquire);
+        for (;;) {
+            uint64_t next = (used >= shrink) ? (used - shrink) : 0U;
+            if (atomic_compare_exchange_weak_explicit(&g_ext_used, &used, next,
+                                                      memory_order_acq_rel,
+                                                      memory_order_acquire)) {
+                break;
+            }
+        }
+    }
+    update_total_peak();
+    return new_raw + hdr_sz;
 }
 
 void bgm4_tracked_free(void *ptr) {
@@ -554,14 +539,10 @@ void bgm4_heap_stats(bgm4_heap_stats_t *out) {
     uint64_t peak = atomic_load_explicit(&g_total_peak, memory_order_acquire);
     if (total_used > peak) peak = total_used;
     if ((uint64_t)g_heap_peak > peak) peak = (uint64_t)g_heap_peak;
-    out->budget_bytes = g_heap_budget;
+    out->budget_bytes = (uint64_t)g_heap_budget + (uint64_t)BGM4_TRACKED_EXT_BUDGET;
     out->used_bytes = total_used;
     out->peak_bytes = peak;
-#ifdef __ORBIS__
     out->committed_bytes = (g_heap_init ? (uint64_t)g_heap_budget : 0ULL) + ext;
-#else
-    out->committed_bytes = total_used;
-#endif
     out->alloc_count = g_heap_allocs;
     pthread_mutex_unlock(&g_heap_mu);
 }

@@ -33,7 +33,7 @@
 #define IPC_POLL_TIMEOUT_MS          250
 #define IPC_TOTAL_REQUEST_TIMEOUT_MS 15000ULL
 #define BGM4_BROWSE_MAX_TRACKS       256U
-#define BGM4_IPC_MAX_TOTAL_RESP_BYTES (4U * 1024U * 1024U)
+#define BGM4_IPC_MAX_TOTAL_RESP_BYTES (2U * 1024U * 1024U)
 
 typedef enum {
     SLOT_RECV_HDR = 0,
@@ -414,12 +414,35 @@ static void slot_reset_srv(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
 }
 
 
-static int slot_set_response(ipc_client_slot_t *s, int code, const char *json_body) {
+static int ipc_budget_allows(const bgm4_ipc_server_t *srv, size_t len) {
+    if (!srv) {
+        return 0;
+    }
+    if (srv->total_body_bytes >= BGM4_IPC_MAX_TOTAL_RESP_BYTES ||
+        srv->total_resp_bytes > BGM4_IPC_MAX_TOTAL_RESP_BYTES - srv->total_body_bytes ||
+        len > BGM4_IPC_MAX_TOTAL_RESP_BYTES - srv->total_body_bytes - srv->total_resp_bytes) {
+        return 0;
+    }
+    return 1;
+}
+
+static int slot_set_response(bgm4_ipc_server_t *srv, ipc_client_slot_t *s,
+                             int code, const char *json_body) {
     const char *body = json_body ? json_body : "{}";
     size_t blen = strlen(body);
+    if (blen > SIZE_MAX - 256U) {
+        slot_reset_srv(srv, s);
+        return -EOVERFLOW;
+    }
     size_t cap = blen + 256U;
+    slot_free_resp(srv, s);
+    if (srv && !ipc_budget_allows(srv, cap)) {
+        slot_reset_srv(srv, s);
+        return -ENOSPC;
+    }
     char *buf = (char *)bgm4_tracked_alloc(cap);
     if (!buf) {
+        slot_reset_srv(srv, s);
         return -ENOMEM;
     }
     int hlen = snprintf(buf, cap,
@@ -431,12 +454,16 @@ static int slot_set_response(ipc_client_slot_t *s, int code, const char *json_bo
                         code, http_reason(code), blen);
     if (hlen < 0 || (size_t)hlen + blen >= cap) {
         bgm4_tracked_free(buf);
+        slot_reset_srv(srv, s);
         return -ENOMEM;
     }
     memcpy(buf + hlen, body, blen);
-    ipc_free(s->resp_buf, s->resp_used_flex);
     s->resp_buf = buf;
     s->resp_used_flex = 2;
+    s->resp_alloc_bytes = cap;
+    if (srv) {
+        srv->total_resp_bytes += cap;
+    }
     s->resp_len = (size_t)hlen + blen;
     s->resp_sent = 0;
     s->state = SLOT_SEND;
@@ -457,31 +484,33 @@ static void slot_attach_response(bgm4_ipc_server_t *srv, ipc_client_slot_t *s,
     s->state = SLOT_SEND;
 }
 
-static int slot_send_json_obj(ipc_client_slot_t *s, int code, cJSON *obj) {
+static int slot_send_json_obj(bgm4_ipc_server_t *srv, ipc_client_slot_t *s,
+                              int code, cJSON *obj) {
     char *txt = cJSON_PrintUnformatted(obj);
     cJSON_Delete(obj);
     if (!txt) {
-        return slot_set_response(s, BGM4_HTTP_INTERNAL_ERROR,
+        return slot_set_response(srv, s, BGM4_HTTP_INTERNAL_ERROR,
                                  "{\"schema_version\":1,\"ok\":false,\"error\":\"oom\"}");
     }
-    int rc = slot_set_response(s, code, txt);
+    int rc = slot_set_response(srv, s, code, txt);
     cJSON_free(txt);
     return rc;
 }
 
-static int slot_send_error(ipc_client_slot_t *s, int code, const char *msg) {
+static int slot_send_error(bgm4_ipc_server_t *srv, ipc_client_slot_t *s,
+                           int code, const char *msg) {
     cJSON *obj = cJSON_CreateObject();
     if (!obj) {
-        return slot_set_response(s, code, "{\"schema_version\":1,\"ok\":false}");
+        return slot_set_response(srv, s, code, "{\"schema_version\":1,\"ok\":false}");
     }
     cJSON_AddNumberToObject(obj, BGM4_JSON_SCHEMA_VERSION, BGM4_SCHEMA_VERSION);
     cJSON_AddBoolToObject(obj, BGM4_JSON_OK, 0);
     cJSON_AddStringToObject(obj, BGM4_JSON_ERROR, msg ? msg : http_reason(code));
-    return slot_send_json_obj(s, code, obj);
+    return slot_send_json_obj(srv, s, code, obj);
 }
 
-static int slot_send_ok(ipc_client_slot_t *s) {
-    return slot_set_response(s, BGM4_HTTP_OK, "{\"schema_version\":1,\"ok\":true}");
+static int slot_send_ok(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
+    return slot_set_response(srv, s, BGM4_HTTP_OK, "{\"schema_version\":1,\"ok\":true}");
 }
 
 static cJSON *track_to_json(const bgm4_track_t *t) {
@@ -563,8 +592,9 @@ static int send_tracks_response(bgm4_ipc_server_t *srv, ipc_client_slot_t *s,
                                 const bgm4_track_t *tracks,
                                 uint32_t count, int include_rev, uint64_t queue_rev,
                                 const char *server_boot_id) {
-    if (srv->total_resp_bytes >= BGM4_IPC_MAX_TOTAL_RESP_BYTES) {
-        return slot_send_error(s, BGM4_HTTP_SERVICE_UNAVAILABLE, "response budget busy");
+    if (srv->total_body_bytes >= BGM4_IPC_MAX_TOTAL_RESP_BYTES ||
+        srv->total_resp_bytes >= BGM4_IPC_MAX_TOTAL_RESP_BYTES - srv->total_body_bytes) {
+        return slot_send_error(srv, s, BGM4_HTTP_SERVICE_UNAVAILABLE, "response budget busy");
     }
     char *resp = NULL;
     size_t resp_len = 0;
@@ -573,13 +603,13 @@ static int send_tracks_response(bgm4_ipc_server_t *srv, ipc_client_slot_t *s,
                                                  queue_rev, &resp, &resp_len, &used_flex);
     if (rc != 0 || !resp) {
         if (rc == -EFBIG) {
-            return slot_send_error(s, BGM4_HTTP_PAYLOAD_TOO_LARGE, "response too large");
+            return slot_send_error(srv, s, BGM4_HTTP_PAYLOAD_TOO_LARGE, "response too large");
         }
-        return slot_send_error(s, BGM4_HTTP_INTERNAL_ERROR, "oom");
+        return slot_send_error(srv, s, BGM4_HTTP_INTERNAL_ERROR, "oom");
     }
-    if (resp_len > BGM4_IPC_MAX_TOTAL_RESP_BYTES - srv->total_resp_bytes) {
+    if (!ipc_budget_allows(srv, resp_len)) {
         ipc_free(resp, used_flex);
-        return slot_send_error(s, BGM4_HTTP_SERVICE_UNAVAILABLE, "response budget busy");
+        return slot_send_error(srv, s, BGM4_HTTP_SERVICE_UNAVAILABLE, "response budget busy");
     }
     slot_attach_response(srv, s, resp, resp_len, used_flex);
     return 0;
@@ -648,7 +678,7 @@ static int check_request_preconditions(bgm4_ipc_server_t *srv, bgm4_queue_state_
     if (sv) {
         if (!cJSON_IsNumber(sv) || !isfinite(sv->valuedouble) ||
             sv->valuedouble != (double)BGM4_SCHEMA_VERSION) {
-            slot_send_error(s, BGM4_HTTP_BAD_REQUEST, "unsupported schema_version");
+            slot_send_error(srv, s, BGM4_HTTP_BAD_REQUEST, "unsupported schema_version");
             return -EINVAL;
         }
     }
@@ -662,12 +692,12 @@ static int check_request_preconditions(bgm4_ipc_server_t *srv, bgm4_queue_state_
         qs = bgm4_daemon_queue(srv->ctx);
     }
     if (!qs) {
-        slot_send_error(s, BGM4_HTTP_SERVICE_UNAVAILABLE, "daemon unavailable");
+        slot_send_error(srv, s, BGM4_HTTP_SERVICE_UNAVAILABLE, "daemon unavailable");
         return -ENOTCONN;
     }
     bgm4_playback_state_t *st = (bgm4_playback_state_t *)calloc(1, sizeof(*st));
     if (!st) {
-        slot_send_error(s, BGM4_HTTP_INTERNAL_ERROR, "oom");
+        slot_send_error(srv, s, BGM4_HTTP_INTERNAL_ERROR, "oom");
         return -ENOMEM;
     }
     queue_state_get_snapshot(qs, st);
@@ -675,7 +705,7 @@ static int check_request_preconditions(bgm4_ipc_server_t *srv, bgm4_queue_state_
         if (!cJSON_IsString(bid) || !bid->valuestring ||
             strcmp(bid->valuestring, st->server_boot_id) != 0) {
             free(st);
-            slot_send_error(s, BGM4_HTTP_CONFLICT, "stale server_boot_id");
+            slot_send_error(srv, s, BGM4_HTTP_CONFLICT, "stale server_boot_id");
             return -EAGAIN;
         }
     }
@@ -685,7 +715,7 @@ static int check_request_preconditions(bgm4_ipc_server_t *srv, bgm4_queue_state_
             (double)(uint64_t)srev->valuedouble != srev->valuedouble ||
             (uint64_t)srev->valuedouble != st->state_rev) {
             free(st);
-            slot_send_error(s, BGM4_HTTP_CONFLICT, "stale state_rev");
+            slot_send_error(srv, s, BGM4_HTTP_CONFLICT, "stale state_rev");
             return -EAGAIN;
         }
     }
@@ -695,7 +725,7 @@ static int check_request_preconditions(bgm4_ipc_server_t *srv, bgm4_queue_state_
             (double)(uint64_t)qrev->valuedouble != qrev->valuedouble ||
             (uint64_t)qrev->valuedouble != st->queue_rev) {
             free(st);
-            slot_send_error(s, BGM4_HTTP_CONFLICT, "stale queue_rev");
+            slot_send_error(srv, s, BGM4_HTTP_CONFLICT, "stale queue_rev");
             return -EAGAIN;
         }
     }
@@ -710,7 +740,7 @@ static int check_empty_or_json_preconditions(bgm4_ipc_server_t *srv, ipc_client_
     bgm4_queue_state_t *qs = srv->ctx ? bgm4_daemon_queue(srv->ctx) : NULL;
     cJSON *body = parse_json_body(s, 1);
     if (!body) {
-        slot_send_error(s, BGM4_HTTP_BAD_REQUEST, "invalid json");
+        slot_send_error(srv, s, BGM4_HTTP_BAD_REQUEST, "invalid json");
         return -EINVAL;
     }
     int prc = check_request_preconditions(srv, qs, body, s);
@@ -750,7 +780,7 @@ static int parse_track_array(const cJSON *arr, bgm4_track_t **out_tracks, uint32
 static void handle_get_health(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
     bgm4_playback_state_t *st = (bgm4_playback_state_t *)calloc(1, sizeof(*st));
     if (!st) {
-        slot_send_error(s, BGM4_HTTP_INTERNAL_ERROR, "oom");
+        slot_send_error(srv, s, BGM4_HTTP_INTERNAL_ERROR, "oom");
         return;
     }
     bgm4_queue_state_t *qs = srv->ctx ? bgm4_daemon_queue(srv->ctx) : NULL;
@@ -796,7 +826,7 @@ static void handle_get_health(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
     cJSON *root = cJSON_CreateObject();
     if (!root) {
         free(st);
-        slot_send_error(s, BGM4_HTTP_INTERNAL_ERROR, "oom");
+        slot_send_error(srv, s, BGM4_HTTP_INTERNAL_ERROR, "oom");
         return;
     }
     cJSON_AddNumberToObject(root, BGM4_JSON_SCHEMA_VERSION, BGM4_SCHEMA_VERSION);
@@ -809,25 +839,25 @@ static void handle_get_health(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
     cJSON_AddNumberToObject(root, BGM4_JSON_RAM_PEAK_BYTES, (double)ram_peak);
     cJSON_AddNumberToObject(root, BGM4_JSON_RAM_COMMITTED_BYTES, (double)ram_committed);
     free(st);
-    slot_send_json_obj(s, BGM4_HTTP_OK, root);
+    slot_send_json_obj(srv, s, BGM4_HTTP_OK, root);
 }
 
 static void handle_get_state(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
     bgm4_queue_state_t *qs = srv->ctx ? bgm4_daemon_queue(srv->ctx) : NULL;
     if (!qs) {
-        slot_send_error(s, BGM4_HTTP_SERVICE_UNAVAILABLE, "daemon unavailable");
+        slot_send_error(srv, s, BGM4_HTTP_SERVICE_UNAVAILABLE, "daemon unavailable");
         return;
     }
     bgm4_playback_state_t *st = (bgm4_playback_state_t *)calloc(1, sizeof(*st));
     if (!st) {
-        slot_send_error(s, BGM4_HTTP_INTERNAL_ERROR, "oom");
+        slot_send_error(srv, s, BGM4_HTTP_INTERNAL_ERROR, "oom");
         return;
     }
     queue_state_get_snapshot(qs, st);
     cJSON *root = cJSON_CreateObject();
     if (!root) {
         free(st);
-        slot_send_error(s, BGM4_HTTP_INTERNAL_ERROR, "oom");
+        slot_send_error(srv, s, BGM4_HTTP_INTERNAL_ERROR, "oom");
         return;
     }
     cJSON_AddNumberToObject(root, BGM4_JSON_SCHEMA_VERSION, BGM4_SCHEMA_VERSION);
@@ -859,17 +889,18 @@ static void handle_get_state(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
     cJSON_AddNumberToObject(root, BGM4_JSON_RAM_PEAK_BYTES, (double)st->ram_peak_bytes);
     cJSON_AddNumberToObject(root, BGM4_JSON_RAM_COMMITTED_BYTES, (double)st->ram_committed_bytes);
     free(st);
-    slot_send_json_obj(s, BGM4_HTTP_OK, root);
+    slot_send_json_obj(srv, s, BGM4_HTTP_OK, root);
 }
 
 static void handle_get_queue(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
     bgm4_queue_state_t *qs = srv->ctx ? bgm4_daemon_queue(srv->ctx) : NULL;
     if (!qs) {
-        slot_send_error(s, BGM4_HTTP_SERVICE_UNAVAILABLE, "daemon unavailable");
+        slot_send_error(srv, s, BGM4_HTTP_SERVICE_UNAVAILABLE, "daemon unavailable");
         return;
     }
-    if (srv->total_resp_bytes >= BGM4_IPC_MAX_TOTAL_RESP_BYTES) {
-        slot_send_error(s, BGM4_HTTP_SERVICE_UNAVAILABLE, "response budget busy");
+    if (srv->total_body_bytes >= BGM4_IPC_MAX_TOTAL_RESP_BYTES ||
+        srv->total_resp_bytes >= BGM4_IPC_MAX_TOTAL_RESP_BYTES - srv->total_body_bytes) {
+        slot_send_error(srv, s, BGM4_HTTP_SERVICE_UNAVAILABLE, "response budget busy");
         return;
     }
     char *resp = NULL;
@@ -878,16 +909,16 @@ static void handle_get_queue(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
     int rc = queue_state_export_queue_http(qs, &resp, &resp_len, &used_flex);
     if (rc != 0 || !resp) {
         if (rc == -EFBIG) {
-            slot_send_error(s, BGM4_HTTP_PAYLOAD_TOO_LARGE, "response too large");
+            slot_send_error(srv, s, BGM4_HTTP_PAYLOAD_TOO_LARGE, "response too large");
             return;
         }
-        slot_send_error(s, BGM4_HTTP_INTERNAL_ERROR,
+        slot_send_error(srv, s, BGM4_HTTP_INTERNAL_ERROR,
                         (rc == -ENOMEM) ? "oom" : "failed to read queue");
         return;
     }
-    if (resp_len > BGM4_IPC_MAX_TOTAL_RESP_BYTES - srv->total_resp_bytes) {
+    if (!ipc_budget_allows(srv, resp_len)) {
         ipc_free(resp, used_flex);
-        slot_send_error(s, BGM4_HTTP_SERVICE_UNAVAILABLE, "response budget busy");
+        slot_send_error(srv, s, BGM4_HTTP_SERVICE_UNAVAILABLE, "response budget busy");
         return;
     }
     slot_attach_response(srv, s, resp, resp_len, used_flex);
@@ -896,31 +927,34 @@ static void handle_get_queue(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
 static void handle_get_local_library(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
     bgm4_queue_state_t *qs = srv->ctx ? bgm4_daemon_queue(srv->ctx) : NULL;
     if (!qs) {
-        slot_send_error(s, BGM4_HTTP_SERVICE_UNAVAILABLE, "daemon unavailable");
+        slot_send_error(srv, s, BGM4_HTTP_SERVICE_UNAVAILABLE, "daemon unavailable");
         return;
     }
     uint32_t est = 0;
     int rc = queue_state_scan_local(qs, NULL, BGM4_QUEUE_MAX_TRACKS, &est);
     if (rc != 0) {
-        slot_send_error(s, BGM4_HTTP_INTERNAL_ERROR, "library scan failed");
+        slot_send_error(srv, s, BGM4_HTTP_INTERNAL_ERROR, "library scan failed");
         return;
     }
     if (est == 0U) {
         send_tracks_response(srv, s, NULL, 0U, 0, 0, NULL);
         return;
     }
+    queue_state_bulk_lock(qs);
     int tracks_used_flex = 0;
     bgm4_track_t *tracks = (bgm4_track_t *)ipc_calloc(est, sizeof(bgm4_track_t),
                                                       &tracks_used_flex);
     if (!tracks) {
-        slot_send_error(s, BGM4_HTTP_INTERNAL_ERROR, "oom");
+        queue_state_bulk_unlock(qs);
+        slot_send_error(srv, s, BGM4_HTTP_INTERNAL_ERROR, "oom");
         return;
     }
     uint32_t count = 0;
     rc = queue_state_scan_local(qs, tracks, est, &count);
     if (rc != 0) {
         ipc_free(tracks, tracks_used_flex);
-        slot_send_error(s, BGM4_HTTP_INTERNAL_ERROR, "library scan failed");
+        queue_state_bulk_unlock(qs);
+        slot_send_error(srv, s, BGM4_HTTP_INTERNAL_ERROR, "library scan failed");
         return;
     }
     uint32_t safe_count = 0;
@@ -935,28 +969,29 @@ static void handle_get_local_library(bgm4_ipc_server_t *srv, ipc_client_slot_t *
     }
     send_tracks_response(srv, s, tracks, safe_count, 0, 0, NULL);
     ipc_free(tracks, tracks_used_flex);
+    queue_state_bulk_unlock(qs);
 }
 
 static void handle_get_config(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
     bgm4_queue_state_t *qs = srv->ctx ? bgm4_daemon_queue(srv->ctx) : NULL;
     if (!qs) {
-        slot_send_error(s, BGM4_HTTP_SERVICE_UNAVAILABLE, "daemon unavailable");
+        slot_send_error(srv, s, BGM4_HTTP_SERVICE_UNAVAILABLE, "daemon unavailable");
         return;
     }
     bgm4_config_t *cfg = (bgm4_config_t *)calloc(1, sizeof(*cfg));
     if (!cfg) {
-        slot_send_error(s, BGM4_HTTP_INTERNAL_ERROR, "oom");
+        slot_send_error(srv, s, BGM4_HTTP_INTERNAL_ERROR, "oom");
         return;
     }
     if (queue_state_get_config(qs, cfg, 0) != 0) {
         free(cfg);
-        slot_send_error(s, BGM4_HTTP_INTERNAL_ERROR, "failed to read config");
+        slot_send_error(srv, s, BGM4_HTTP_INTERNAL_ERROR, "failed to read config");
         return;
     }
     cJSON *root = cJSON_CreateObject();
     if (!root) {
         free(cfg);
-        slot_send_error(s, BGM4_HTTP_INTERNAL_ERROR, "oom");
+        slot_send_error(srv, s, BGM4_HTTP_INTERNAL_ERROR, "oom");
         return;
     }
     cJSON_AddNumberToObject(root, BGM4_JSON_SCHEMA_VERSION, BGM4_SCHEMA_VERSION);
@@ -989,18 +1024,19 @@ static void handle_get_config(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
         cJSON_AddItemToArray(pinned, it);
     }
     free(cfg);
-    slot_send_json_obj(s, BGM4_HTTP_OK, root);
+    slot_send_json_obj(srv, s, BGM4_HTTP_OK, root);
 }
 
 static void handle_post_config(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
     bgm4_queue_state_t *qs = srv->ctx ? bgm4_daemon_queue(srv->ctx) : NULL;
     if (!qs) {
-        slot_send_error(s, BGM4_HTTP_SERVICE_UNAVAILABLE, "daemon unavailable");
+        slot_send_error(srv, s, BGM4_HTTP_SERVICE_UNAVAILABLE, "daemon unavailable");
         return;
     }
     cJSON *body = parse_json_body(s, 0);
+    slot_free_body(srv, s);
     if (!body) {
-        slot_send_error(s, BGM4_HTTP_BAD_REQUEST, "invalid json");
+        slot_send_error(srv, s, BGM4_HTTP_BAD_REQUEST, "invalid json");
         return;
     }
     if (check_request_preconditions(srv, qs, body, s) != 0) {
@@ -1018,7 +1054,7 @@ static void handle_post_config(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
             bgm4_secure_zero(pw->valuestring, strlen(pw->valuestring));
         }
         cJSON_Delete(body);
-        slot_send_error(s, BGM4_HTTP_INTERNAL_ERROR, "oom");
+        slot_send_error(srv, s, BGM4_HTTP_INTERNAL_ERROR, "oom");
         return;
     }
     (void)queue_state_get_config(qs, cfg, 0);
@@ -1095,10 +1131,10 @@ static void handle_post_config(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
     }
     cJSON_Delete(body);
     if (rc != 0) {
-        slot_send_error(s, BGM4_HTTP_INTERNAL_ERROR, "config update failed");
+        slot_send_error(srv, s, BGM4_HTTP_INTERNAL_ERROR, "config update failed");
         return;
     }
-    slot_send_ok(s);
+    slot_send_ok(srv, s);
     return;
 
 bad_req:
@@ -1108,18 +1144,18 @@ bad_req:
         bgm4_secure_zero(pass->valuestring, strlen(pass->valuestring));
     }
     cJSON_Delete(body);
-    slot_send_error(s, BGM4_HTTP_BAD_REQUEST, "invalid config payload");
+    slot_send_error(srv, s, BGM4_HTTP_BAD_REQUEST, "invalid config payload");
 }
 
 static void handle_post_play(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
     bgm4_queue_state_t *qs = srv->ctx ? bgm4_daemon_queue(srv->ctx) : NULL;
     if (!qs) {
-        slot_send_error(s, BGM4_HTTP_SERVICE_UNAVAILABLE, "daemon unavailable");
+        slot_send_error(srv, s, BGM4_HTTP_SERVICE_UNAVAILABLE, "daemon unavailable");
         return;
     }
     cJSON *body = parse_json_body(s, 1);
     if (!body) {
-        slot_send_error(s, BGM4_HTTP_BAD_REQUEST, "invalid json");
+        slot_send_error(srv, s, BGM4_HTTP_BAD_REQUEST, "invalid json");
         return;
     }
     if (check_request_preconditions(srv, qs, body, s) != 0) {
@@ -1132,7 +1168,7 @@ static void handle_post_play(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
 
     bgm4_track_t *trk = (bgm4_track_t *)calloc(1, sizeof(*trk));
     if (!trk) {
-        slot_send_error(s, BGM4_HTTP_INTERNAL_ERROR, "oom");
+        slot_send_error(srv, s, BGM4_HTTP_INTERNAL_ERROR, "oom");
         return;
     }
     int rc = 0;
@@ -1140,7 +1176,7 @@ static void handle_post_play(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
         rc = queue_state_select_index(qs, idx, trk);
         if (rc != 0) {
             free(trk);
-            slot_send_error(s, BGM4_HTTP_BAD_REQUEST, "invalid index");
+            slot_send_error(srv, s, BGM4_HTTP_BAD_REQUEST, "invalid index");
             return;
         }
         rc = bgm4_daemon_cmd_play_track(srv->ctx, trk, 0);
@@ -1148,7 +1184,7 @@ static void handle_post_play(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
         bgm4_playback_state_t *st = (bgm4_playback_state_t *)calloc(1, sizeof(*st));
         if (!st) {
             free(trk);
-            slot_send_error(s, BGM4_HTTP_INTERNAL_ERROR, "oom");
+            slot_send_error(srv, s, BGM4_HTTP_INTERNAL_ERROR, "oom");
             return;
         }
         queue_state_get_snapshot(qs, st);
@@ -1161,23 +1197,23 @@ static void handle_post_play(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
         } else {
             free(st);
             free(trk);
-            slot_send_error(s, BGM4_HTTP_CONFLICT, "queue is empty");
+            slot_send_error(srv, s, BGM4_HTTP_CONFLICT, "queue is empty");
             return;
         }
         free(st);
     }
     free(trk);
     if (rc != 0) {
-        slot_send_error(s, BGM4_HTTP_INTERNAL_ERROR, "play failed");
+        slot_send_error(srv, s, BGM4_HTTP_INTERNAL_ERROR, "play failed");
         return;
     }
-    slot_send_ok(s);
+    slot_send_ok(srv, s);
 }
 
 static void handle_post_toggle(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
     bgm4_queue_state_t *qs = srv->ctx ? bgm4_daemon_queue(srv->ctx) : NULL;
     if (!qs) {
-        slot_send_error(s, BGM4_HTTP_SERVICE_UNAVAILABLE, "daemon unavailable");
+        slot_send_error(srv, s, BGM4_HTTP_SERVICE_UNAVAILABLE, "daemon unavailable");
         return;
     }
     if (check_empty_or_json_preconditions(srv, s) != 0) {
@@ -1185,7 +1221,7 @@ static void handle_post_toggle(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
     }
     bgm4_playback_state_t *st = (bgm4_playback_state_t *)calloc(1, sizeof(*st));
     if (!st) {
-        slot_send_error(s, BGM4_HTTP_INTERNAL_ERROR, "oom");
+        slot_send_error(srv, s, BGM4_HTTP_INTERNAL_ERROR, "oom");
         return;
     }
     queue_state_get_snapshot(qs, st);
@@ -1200,7 +1236,7 @@ static void handle_post_toggle(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
         bgm4_track_t *trk = (bgm4_track_t *)calloc(1, sizeof(*trk));
         if (!trk) {
             free(st);
-            slot_send_error(s, BGM4_HTTP_INTERNAL_ERROR, "oom");
+            slot_send_error(srv, s, BGM4_HTTP_INTERNAL_ERROR, "oom");
             return;
         }
         if (queue_state_select_index(qs, 0, trk) == 0) {
@@ -1211,27 +1247,27 @@ static void handle_post_toggle(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
         free(trk);
     } else {
         free(st);
-        slot_send_error(s, BGM4_HTTP_CONFLICT, "queue is empty");
+        slot_send_error(srv, s, BGM4_HTTP_CONFLICT, "queue is empty");
         return;
     }
     free(st);
     if (rc != 0) {
-        slot_send_error(s, BGM4_HTTP_INTERNAL_ERROR, "toggle failed");
+        slot_send_error(srv, s, BGM4_HTTP_INTERNAL_ERROR, "toggle failed");
         return;
     }
-    slot_send_ok(s);
+    slot_send_ok(srv, s);
 }
 
 static void handle_post_queue_replace(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
     bgm4_queue_state_t *qs = srv->ctx ? bgm4_daemon_queue(srv->ctx) : NULL;
     if (!qs) {
-        slot_send_error(s, BGM4_HTTP_SERVICE_UNAVAILABLE, "daemon unavailable");
+        slot_send_error(srv, s, BGM4_HTTP_SERVICE_UNAVAILABLE, "daemon unavailable");
         return;
     }
     cJSON *body = parse_json_body(s, 0);
     slot_free_body(srv, s);
     if (!body) {
-        slot_send_error(s, BGM4_HTTP_BAD_REQUEST, "invalid json");
+        slot_send_error(srv, s, BGM4_HTTP_BAD_REQUEST, "invalid json");
         return;
     }
     if (check_request_preconditions(srv, qs, body, s) != 0) {
@@ -1242,13 +1278,15 @@ static void handle_post_queue_replace(bgm4_ipc_server_t *srv, ipc_client_slot_t 
     bgm4_track_t *tracks = NULL;
     uint32_t count = 0;
     int tracks_used_flex = 0;
+    queue_state_bulk_lock(qs);
     int rc = parse_track_array(arr, &tracks, &count, &tracks_used_flex);
     if (rc != 0) {
+        queue_state_bulk_unlock(qs);
         cJSON_Delete(body);
         if (rc == -EFBIG) {
-            slot_send_error(s, BGM4_HTTP_PAYLOAD_TOO_LARGE, "too many tracks");
+            slot_send_error(srv, s, BGM4_HTTP_PAYLOAD_TOO_LARGE, "too many tracks");
         } else {
-            slot_send_error(s, BGM4_HTTP_BAD_REQUEST,
+            slot_send_error(srv, s, BGM4_HTTP_BAD_REQUEST,
                             (rc == -EACCES) ? "path not allowed" : "invalid tracks array");
         }
         return;
@@ -1258,21 +1296,24 @@ static void handle_post_queue_replace(bgm4_ipc_server_t *srv, ipc_client_slot_t 
     cJSON_Delete(body);
     if (has_idx && count > 0 && (start_idx < -1 || start_idx >= (int)count)) {
         ipc_free(tracks, tracks_used_flex);
-        slot_send_error(s, BGM4_HTTP_BAD_REQUEST, "invalid start index");
+        queue_state_bulk_unlock(qs);
+        slot_send_error(srv, s, BGM4_HTTP_BAD_REQUEST, "invalid start index");
         return;
     }
 
     bgm4_track_t *started = (bgm4_track_t *)calloc(1, sizeof(*started));
     if (!started) {
         ipc_free(tracks, tracks_used_flex);
-        slot_send_error(s, BGM4_HTTP_INTERNAL_ERROR, "oom");
+        queue_state_bulk_unlock(qs);
+        slot_send_error(srv, s, BGM4_HTTP_INTERNAL_ERROR, "oom");
         return;
     }
     rc = queue_state_replace(qs, tracks, count, start_idx, started);
     ipc_free(tracks, tracks_used_flex);
+    queue_state_bulk_unlock(qs);
     if (rc != 0) {
         free(started);
-        slot_send_error(s, BGM4_HTTP_BAD_REQUEST, "queue replace failed");
+        slot_send_error(srv, s, BGM4_HTTP_BAD_REQUEST, "queue replace failed");
         return;
     }
     if (count > 0 && start_idx >= 0) {
@@ -1287,7 +1328,7 @@ static void handle_post_queue_replace(bgm4_ipc_server_t *srv, ipc_client_slot_t 
     if (!st || !root) {
         free(st);
         cJSON_Delete(root);
-        slot_send_ok(s);
+        slot_send_ok(srv, s);
         return;
     }
     queue_state_get_snapshot(qs, st);
@@ -1295,19 +1336,19 @@ static void handle_post_queue_replace(bgm4_ipc_server_t *srv, ipc_client_slot_t 
     cJSON_AddBoolToObject(root, BGM4_JSON_OK, 1);
     cJSON_AddNumberToObject(root, BGM4_JSON_QUEUE_REV, (double)st->queue_rev);
     free(st);
-    slot_send_json_obj(s, BGM4_HTTP_OK, root);
+    slot_send_json_obj(srv, s, BGM4_HTTP_OK, root);
 }
 
 static void handle_post_queue_append(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
     bgm4_queue_state_t *qs = srv->ctx ? bgm4_daemon_queue(srv->ctx) : NULL;
     if (!qs) {
-        slot_send_error(s, BGM4_HTTP_SERVICE_UNAVAILABLE, "daemon unavailable");
+        slot_send_error(srv, s, BGM4_HTTP_SERVICE_UNAVAILABLE, "daemon unavailable");
         return;
     }
     cJSON *body = parse_json_body(s, 0);
     slot_free_body(srv, s);
     if (!body) {
-        slot_send_error(s, BGM4_HTTP_BAD_REQUEST, "invalid json");
+        slot_send_error(srv, s, BGM4_HTTP_BAD_REQUEST, "invalid json");
         return;
     }
     if (check_request_preconditions(srv, qs, body, s) != 0) {
@@ -1318,13 +1359,15 @@ static void handle_post_queue_append(bgm4_ipc_server_t *srv, ipc_client_slot_t *
     bgm4_track_t *tracks = NULL;
     uint32_t count = 0;
     int tracks_used_flex = 0;
+    queue_state_bulk_lock(qs);
     int rc = parse_track_array(arr, &tracks, &count, &tracks_used_flex);
     cJSON_Delete(body);
     if (rc != 0) {
+        queue_state_bulk_unlock(qs);
         if (rc == -EFBIG) {
-            slot_send_error(s, BGM4_HTTP_PAYLOAD_TOO_LARGE, "too many tracks");
+            slot_send_error(srv, s, BGM4_HTTP_PAYLOAD_TOO_LARGE, "too many tracks");
         } else {
-            slot_send_error(s, BGM4_HTTP_BAD_REQUEST,
+            slot_send_error(srv, s, BGM4_HTTP_BAD_REQUEST,
                             (rc == -EACCES) ? "path not allowed" : "invalid tracks array");
         }
         return;
@@ -1333,7 +1376,8 @@ static void handle_post_queue_append(bgm4_ipc_server_t *srv, ipc_client_slot_t *
     bgm4_playback_state_t *st = (bgm4_playback_state_t *)calloc(1, sizeof(*st));
     if (!st) {
         ipc_free(tracks, tracks_used_flex);
-        slot_send_error(s, BGM4_HTTP_INTERNAL_ERROR, "oom");
+        queue_state_bulk_unlock(qs);
+        slot_send_error(srv, s, BGM4_HTTP_INTERNAL_ERROR, "oom");
         return;
     }
     queue_state_get_snapshot(qs, st);
@@ -1341,40 +1385,43 @@ static void handle_post_queue_append(bgm4_ipc_server_t *srv, ipc_client_slot_t *
         count > BGM4_QUEUE_MAX_TRACKS - st->queue_count) {
         free(st);
         ipc_free(tracks, tracks_used_flex);
-        slot_send_error(s, BGM4_HTTP_PAYLOAD_TOO_LARGE, "queue limit exceeded");
+        queue_state_bulk_unlock(qs);
+        slot_send_error(srv, s, BGM4_HTTP_PAYLOAD_TOO_LARGE, "queue limit exceeded");
         return;
     }
 
     rc = queue_state_append(qs, tracks, count);
     ipc_free(tracks, tracks_used_flex);
+    queue_state_bulk_unlock(qs);
     if (rc != 0) {
         free(st);
-        slot_send_error(s, BGM4_HTTP_BAD_REQUEST, "queue append failed");
+        slot_send_error(srv, s, BGM4_HTTP_BAD_REQUEST, "queue append failed");
         return;
     }
     queue_state_get_snapshot(qs, st);
     cJSON *root = cJSON_CreateObject();
     if (!root) {
         free(st);
-        slot_send_ok(s);
+        slot_send_ok(srv, s);
         return;
     }
     cJSON_AddNumberToObject(root, BGM4_JSON_SCHEMA_VERSION, BGM4_SCHEMA_VERSION);
     cJSON_AddBoolToObject(root, BGM4_JSON_OK, 1);
     cJSON_AddNumberToObject(root, BGM4_JSON_QUEUE_REV, (double)st->queue_rev);
     free(st);
-    slot_send_json_obj(s, BGM4_HTTP_OK, root);
+    slot_send_json_obj(srv, s, BGM4_HTTP_OK, root);
 }
 
 static void handle_post_cache_notify(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
     bgm4_queue_state_t *qs = srv->ctx ? bgm4_daemon_queue(srv->ctx) : NULL;
     if (!qs) {
-        slot_send_error(s, BGM4_HTTP_SERVICE_UNAVAILABLE, "daemon unavailable");
+        slot_send_error(srv, s, BGM4_HTTP_SERVICE_UNAVAILABLE, "daemon unavailable");
         return;
     }
     cJSON *body = parse_json_body(s, 0);
+    slot_free_body(srv, s);
     if (!body) {
-        slot_send_error(s, BGM4_HTTP_BAD_REQUEST, "invalid json");
+        slot_send_error(srv, s, BGM4_HTTP_BAD_REQUEST, "invalid json");
         return;
     }
     if (check_request_preconditions(srv, qs, body, s) != 0) {
@@ -1391,31 +1438,32 @@ static void handle_post_cache_notify(bgm4_ipc_server_t *srv, ipc_client_slot_t *
     cJSON_Delete(body);
 
     if (track_id[0] == '\0' || local_path[0] == '\0') {
-        slot_send_error(s, BGM4_HTTP_BAD_REQUEST, "missing track_id or local_path");
+        slot_send_error(srv, s, BGM4_HTTP_BAD_REQUEST, "missing track_id or local_path");
         return;
     }
     if (!bgm4_path_is_allowed(local_path) ||
         (art_path[0] != '\0' && !bgm4_path_is_allowed(art_path))) {
-        slot_send_error(s, BGM4_HTTP_BAD_REQUEST, "path not allowed");
+        slot_send_error(srv, s, BGM4_HTTP_BAD_REQUEST, "path not allowed");
         return;
     }
     int rc = queue_state_notify_cached(qs, track_id, local_path, art_path, size_bytes);
     if (rc != 0) {
-        slot_send_error(s, BGM4_HTTP_BAD_REQUEST, "cache notify failed");
+        slot_send_error(srv, s, BGM4_HTTP_BAD_REQUEST, "cache notify failed");
         return;
     }
-    slot_send_ok(s);
+    slot_send_ok(srv, s);
 }
 
 static void handle_post_subsonic_browse(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
     bgm4_net_loader_t *nl = srv->ctx ? bgm4_daemon_loader(srv->ctx) : NULL;
     if (!nl) {
-        slot_send_error(s, BGM4_HTTP_SERVICE_UNAVAILABLE, "loader unavailable");
+        slot_send_error(srv, s, BGM4_HTTP_SERVICE_UNAVAILABLE, "loader unavailable");
         return;
     }
     cJSON *body = parse_json_body(s, 0);
+    slot_free_body(srv, s);
     if (!body) {
-        slot_send_error(s, BGM4_HTTP_BAD_REQUEST, "invalid json");
+        slot_send_error(srv, s, BGM4_HTTP_BAD_REQUEST, "invalid json");
         return;
     }
     if (check_request_preconditions(srv, srv->ctx ? bgm4_daemon_queue(srv->ctx) : NULL, body, s) != 0) {
@@ -1431,7 +1479,7 @@ static void handle_post_subsonic_browse(bgm4_ipc_server_t *srv, ipc_client_slot_
     cJSON_Delete(body);
 
     if (mode[0] == '\0') {
-        slot_send_error(s, BGM4_HTTP_BAD_REQUEST, "missing mode");
+        slot_send_error(srv, s, BGM4_HTTP_BAD_REQUEST, "missing mode");
         return;
     }
 
@@ -1440,7 +1488,7 @@ static void handle_post_subsonic_browse(bgm4_ipc_server_t *srv, ipc_client_slot_
     if (!srv->browse_thread_started || srv->browse_busy) {
         int busy = srv->browse_busy;
         pthread_mutex_unlock(&srv->browse_mu);
-        slot_send_error(s, busy ? BGM4_HTTP_CONFLICT : BGM4_HTTP_SERVICE_UNAVAILABLE,
+        slot_send_error(srv, s, busy ? BGM4_HTTP_CONFLICT : BGM4_HTTP_SERVICE_UNAVAILABLE,
                         busy ? "browse already in progress" : "browse worker unavailable");
         return;
     }
@@ -1466,64 +1514,70 @@ static void dispatch_request(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
     const char *t = s->target;
 
     if (!is_get && !is_post) {
-        slot_send_error(s, BGM4_HTTP_METHOD_NOT_ALLOWED, "method not allowed");
+        slot_send_error(srv, s, BGM4_HTTP_METHOD_NOT_ALLOWED, "method not allowed");
         return;
     }
 
     if (strcmp(t, BGM4_ROUTE_HEALTH) == 0) {
-        if (!is_get) { slot_send_error(s, BGM4_HTTP_METHOD_NOT_ALLOWED, "GET only"); return; }
+        if (!is_get) { slot_send_error(srv, s, BGM4_HTTP_METHOD_NOT_ALLOWED, "GET only"); return; }
         handle_get_health(srv, s);
     } else if (strcmp(t, BGM4_ROUTE_STATE) == 0) {
-        if (!is_get) { slot_send_error(s, BGM4_HTTP_METHOD_NOT_ALLOWED, "GET only"); return; }
+        if (!is_get) { slot_send_error(srv, s, BGM4_HTTP_METHOD_NOT_ALLOWED, "GET only"); return; }
         handle_get_state(srv, s);
     } else if (strcmp(t, BGM4_ROUTE_QUEUE) == 0) {
-        if (!is_get) { slot_send_error(s, BGM4_HTTP_METHOD_NOT_ALLOWED, "GET only"); return; }
+        if (!is_get) { slot_send_error(srv, s, BGM4_HTTP_METHOD_NOT_ALLOWED, "GET only"); return; }
         handle_get_queue(srv, s);
     } else if (strcmp(t, BGM4_ROUTE_LIBRARY_LOCAL) == 0) {
-        if (!is_get) { slot_send_error(s, BGM4_HTTP_METHOD_NOT_ALLOWED, "GET only"); return; }
+        if (!is_get) { slot_send_error(srv, s, BGM4_HTTP_METHOD_NOT_ALLOWED, "GET only"); return; }
         handle_get_local_library(srv, s);
     } else if (strcmp(t, BGM4_ROUTE_CONFIG) == 0) {
         if (is_get) handle_get_config(srv, s);
         else handle_post_config(srv, s);
     } else if (strcmp(t, BGM4_ROUTE_PLAY) == 0) {
-        if (!is_post) { slot_send_error(s, BGM4_HTTP_METHOD_NOT_ALLOWED, "POST only"); return; }
+        if (!is_post) { slot_send_error(srv, s, BGM4_HTTP_METHOD_NOT_ALLOWED, "POST only"); return; }
         handle_post_play(srv, s);
     } else if (strcmp(t, BGM4_ROUTE_PAUSE) == 0) {
-        if (!is_post) { slot_send_error(s, BGM4_HTTP_METHOD_NOT_ALLOWED, "POST only"); return; }
+        if (!is_post) { slot_send_error(srv, s, BGM4_HTTP_METHOD_NOT_ALLOWED, "POST only"); return; }
         if (check_empty_or_json_preconditions(srv, s) != 0) return;
-        if (!srv->ctx || bgm4_daemon_cmd_pause(srv->ctx, 1) != 0)
-            slot_send_error(s, BGM4_HTTP_INTERNAL_ERROR, "pause failed");
-        else
-            slot_send_ok(s);
+        int pause_rc = srv->ctx ? bgm4_daemon_cmd_pause(srv->ctx, 1) : -ENOTCONN;
+        if (pause_rc == -EAGAIN) {
+            slot_send_error(srv, s, BGM4_HTTP_CONFLICT, "nothing playing");
+        } else if (pause_rc == -ECANCELED || pause_rc == -ENOTCONN) {
+            slot_send_error(srv, s, BGM4_HTTP_SERVICE_UNAVAILABLE, "daemon unavailable");
+        } else if (pause_rc != 0) {
+            slot_send_error(srv, s, BGM4_HTTP_INTERNAL_ERROR, "pause failed");
+        } else {
+            slot_send_ok(srv, s);
+        }
     } else if (strcmp(t, BGM4_ROUTE_TOGGLE) == 0) {
-        if (!is_post) { slot_send_error(s, BGM4_HTTP_METHOD_NOT_ALLOWED, "POST only"); return; }
+        if (!is_post) { slot_send_error(srv, s, BGM4_HTTP_METHOD_NOT_ALLOWED, "POST only"); return; }
         handle_post_toggle(srv, s);
     } else if (strcmp(t, BGM4_ROUTE_STOP) == 0) {
-        if (!is_post) { slot_send_error(s, BGM4_HTTP_METHOD_NOT_ALLOWED, "POST only"); return; }
+        if (!is_post) { slot_send_error(srv, s, BGM4_HTTP_METHOD_NOT_ALLOWED, "POST only"); return; }
         if (check_empty_or_json_preconditions(srv, s) != 0) return;
         if (!srv->ctx || bgm4_daemon_cmd_stop(srv->ctx) != 0)
-            slot_send_error(s, BGM4_HTTP_INTERNAL_ERROR, "stop failed");
+            slot_send_error(srv, s, BGM4_HTTP_INTERNAL_ERROR, "stop failed");
         else
-            slot_send_ok(s);
+            slot_send_ok(srv, s);
     } else if (strcmp(t, BGM4_ROUTE_NEXT) == 0) {
-        if (!is_post) { slot_send_error(s, BGM4_HTTP_METHOD_NOT_ALLOWED, "POST only"); return; }
+        if (!is_post) { slot_send_error(srv, s, BGM4_HTTP_METHOD_NOT_ALLOWED, "POST only"); return; }
         if (check_empty_or_json_preconditions(srv, s) != 0) return;
         if (!srv->ctx || bgm4_daemon_cmd_next(srv->ctx, 1) != 0)
-            slot_send_error(s, BGM4_HTTP_INTERNAL_ERROR, "next failed");
+            slot_send_error(srv, s, BGM4_HTTP_INTERNAL_ERROR, "next failed");
         else
-            slot_send_ok(s);
+            slot_send_ok(srv, s);
     } else if (strcmp(t, BGM4_ROUTE_PREV) == 0) {
-        if (!is_post) { slot_send_error(s, BGM4_HTTP_METHOD_NOT_ALLOWED, "POST only"); return; }
+        if (!is_post) { slot_send_error(srv, s, BGM4_HTTP_METHOD_NOT_ALLOWED, "POST only"); return; }
         if (check_empty_or_json_preconditions(srv, s) != 0) return;
         if (!srv->ctx || bgm4_daemon_cmd_prev(srv->ctx) != 0)
-            slot_send_error(s, BGM4_HTTP_INTERNAL_ERROR, "prev failed");
+            slot_send_error(srv, s, BGM4_HTTP_INTERNAL_ERROR, "prev failed");
         else
-            slot_send_ok(s);
+            slot_send_ok(srv, s);
     } else if (strcmp(t, BGM4_ROUTE_SEEK) == 0) {
-        if (!is_post) { slot_send_error(s, BGM4_HTTP_METHOD_NOT_ALLOWED, "POST only"); return; }
+        if (!is_post) { slot_send_error(srv, s, BGM4_HTTP_METHOD_NOT_ALLOWED, "POST only"); return; }
         cJSON *body = parse_json_body(s, 0);
         if (!body) {
-            slot_send_error(s, BGM4_HTTP_BAD_REQUEST, "invalid json");
+            slot_send_error(srv, s, BGM4_HTTP_BAD_REQUEST, "invalid json");
             return;
         }
         bgm4_queue_state_t *qs = srv->ctx ? bgm4_daemon_queue(srv->ctx) : NULL;
@@ -1534,14 +1588,14 @@ static void dispatch_request(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
         const cJSON *is_live = cJSON_GetObjectItemCaseSensitive(body, BGM4_JSON_IS_LIVE);
         if (cJSON_IsTrue(is_live)) {
             cJSON_Delete(body);
-            slot_send_error(s, BGM4_HTTP_BAD_REQUEST, "cannot seek live stream");
+            slot_send_error(srv, s, BGM4_HTTP_BAD_REQUEST, "cannot seek live stream");
             return;
         }
         const cJSON *pos = cJSON_GetObjectItemCaseSensitive(body, BGM4_JSON_POSITION_MS);
         if (!cJSON_IsNumber(pos) || !isfinite(pos->valuedouble) ||
             pos->valuedouble < 0.0 || pos->valuedouble > (double)UINT32_MAX) {
             cJSON_Delete(body);
-            slot_send_error(s, BGM4_HTTP_BAD_REQUEST, "invalid position_ms");
+            slot_send_error(srv, s, BGM4_HTTP_BAD_REQUEST, "invalid position_ms");
             return;
         }
         int has_expected_track_id = 0;
@@ -1550,13 +1604,13 @@ static void dispatch_request(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
         if (etid && !cJSON_IsNull(etid)) {
             if (!cJSON_IsString(etid) || !etid->valuestring) {
                 cJSON_Delete(body);
-                slot_send_error(s, BGM4_HTTP_BAD_REQUEST, "invalid expected_track_id");
+                slot_send_error(srv, s, BGM4_HTTP_BAD_REQUEST, "invalid expected_track_id");
                 return;
             }
             if (etid->valuestring[0] == '\0' ||
                 strnlen(etid->valuestring, BGM4_MAX_STR_LEN) >= BGM4_MAX_STR_LEN) {
                 cJSON_Delete(body);
-                slot_send_error(s, BGM4_HTTP_CONFLICT, "track mismatch");
+                slot_send_error(srv, s, BGM4_HTTP_CONFLICT, "track mismatch");
                 return;
             }
             has_expected_track_id = 1;
@@ -1565,25 +1619,25 @@ static void dispatch_request(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
         uint32_t pos_ms = (uint32_t)pos->valuedouble;
         cJSON_Delete(body);
         if (!srv->ctx) {
-            slot_send_error(s, BGM4_HTTP_INTERNAL_ERROR, "seek failed");
+            slot_send_error(srv, s, BGM4_HTTP_INTERNAL_ERROR, "seek failed");
             return;
         }
         int src = bgm4_daemon_cmd_seek_checked(
             srv->ctx, pos_ms, has_expected_track_id ? expected_track_id : NULL);
         if (src == -EAGAIN) {
-            slot_send_error(s, BGM4_HTTP_CONFLICT, "track changed");
+            slot_send_error(srv, s, BGM4_HTTP_CONFLICT, "track changed");
         } else if (src == -ENOTSUP) {
-            slot_send_error(s, BGM4_HTTP_BAD_REQUEST, "seek not supported");
+            slot_send_error(srv, s, BGM4_HTTP_BAD_REQUEST, "seek not supported");
         } else if (src != 0) {
-            slot_send_error(s, BGM4_HTTP_INTERNAL_ERROR, "seek failed");
+            slot_send_error(srv, s, BGM4_HTTP_INTERNAL_ERROR, "seek failed");
         } else {
-            slot_send_ok(s);
+            slot_send_ok(srv, s);
         }
     } else if (strcmp(t, BGM4_ROUTE_VOLUME) == 0) {
-        if (!is_post) { slot_send_error(s, BGM4_HTTP_METHOD_NOT_ALLOWED, "POST only"); return; }
+        if (!is_post) { slot_send_error(srv, s, BGM4_HTTP_METHOD_NOT_ALLOWED, "POST only"); return; }
         cJSON *body = parse_json_body(s, 0);
         if (!body) {
-            slot_send_error(s, BGM4_HTTP_BAD_REQUEST, "invalid json");
+            slot_send_error(srv, s, BGM4_HTTP_BAD_REQUEST, "invalid json");
             return;
         }
         bgm4_queue_state_t *qs = srv->ctx ? bgm4_daemon_queue(srv->ctx) : NULL;
@@ -1595,25 +1649,25 @@ static void dispatch_request(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
         int vol = json_get_int(body, BGM4_JSON_VOLUME, -1, &has_vol);
         cJSON_Delete(body);
         if (!has_vol || vol < 0 || vol > 100) {
-            slot_send_error(s, BGM4_HTTP_BAD_REQUEST, "volume must be 0..100");
+            slot_send_error(srv, s, BGM4_HTTP_BAD_REQUEST, "volume must be 0..100");
             return;
         }
         if (!srv->ctx || bgm4_daemon_cmd_volume(srv->ctx, vol) != 0)
-            slot_send_error(s, BGM4_HTTP_INTERNAL_ERROR, "volume failed");
+            slot_send_error(srv, s, BGM4_HTTP_INTERNAL_ERROR, "volume failed");
         else
-            slot_send_ok(s);
+            slot_send_ok(srv, s);
     } else if (strcmp(t, BGM4_ROUTE_MODE) == 0) {
-        if (!is_post) { slot_send_error(s, BGM4_HTTP_METHOD_NOT_ALLOWED, "POST only"); return; }
+        if (!is_post) { slot_send_error(srv, s, BGM4_HTTP_METHOD_NOT_ALLOWED, "POST only"); return; }
         bgm4_queue_state_t *qs = srv->ctx ? bgm4_daemon_queue(srv->ctx) : NULL;
-        if (!qs) { slot_send_error(s, BGM4_HTTP_SERVICE_UNAVAILABLE, "daemon unavailable"); return; }
+        if (!qs) { slot_send_error(srv, s, BGM4_HTTP_SERVICE_UNAVAILABLE, "daemon unavailable"); return; }
         cJSON *body = parse_json_body(s, 0);
-        if (!body) { slot_send_error(s, BGM4_HTTP_BAD_REQUEST, "invalid json"); return; }
+        if (!body) { slot_send_error(srv, s, BGM4_HTTP_BAD_REQUEST, "invalid json"); return; }
         if (check_request_preconditions(srv, qs, body, s) != 0) {
             cJSON_Delete(body);
             return;
         }
         bgm4_playback_state_t *st = (bgm4_playback_state_t *)calloc(1, sizeof(*st));
-        if (!st) { cJSON_Delete(body); slot_send_error(s, BGM4_HTTP_INTERNAL_ERROR, "oom"); return; }
+        if (!st) { cJSON_Delete(body); slot_send_error(srv, s, BGM4_HTTP_INTERNAL_ERROR, "oom"); return; }
         queue_state_get_snapshot(qs, st);
         int shuffle = json_get_bool(body, BGM4_JSON_SHUFFLE, st->shuffle);
         int has_rep = 0;
@@ -1621,25 +1675,25 @@ static void dispatch_request(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
         free(st);
         cJSON_Delete(body);
         if (has_rep && (rep < BGM4_REPEAT_OFF || rep > BGM4_REPEAT_ALL)) {
-            slot_send_error(s, BGM4_HTTP_BAD_REQUEST, "invalid repeat mode");
+            slot_send_error(srv, s, BGM4_HTTP_BAD_REQUEST, "invalid repeat mode");
             return;
         }
         if (bgm4_daemon_cmd_mode(srv->ctx, shuffle, (bgm4_repeat_mode_t)rep) != 0)
-            slot_send_error(s, BGM4_HTTP_INTERNAL_ERROR, "mode failed");
+            slot_send_error(srv, s, BGM4_HTTP_INTERNAL_ERROR, "mode failed");
         else
-            slot_send_ok(s);
+            slot_send_ok(srv, s);
     } else if (strcmp(t, BGM4_ROUTE_QUEUE_REPLACE) == 0) {
-        if (!is_post) { slot_send_error(s, BGM4_HTTP_METHOD_NOT_ALLOWED, "POST only"); return; }
+        if (!is_post) { slot_send_error(srv, s, BGM4_HTTP_METHOD_NOT_ALLOWED, "POST only"); return; }
         handle_post_queue_replace(srv, s);
     } else if (strcmp(t, BGM4_ROUTE_QUEUE_APPEND) == 0) {
-        if (!is_post) { slot_send_error(s, BGM4_HTTP_METHOD_NOT_ALLOWED, "POST only"); return; }
+        if (!is_post) { slot_send_error(srv, s, BGM4_HTTP_METHOD_NOT_ALLOWED, "POST only"); return; }
         handle_post_queue_append(srv, s);
     } else if (strcmp(t, BGM4_ROUTE_QUEUE_REMOVE) == 0) {
-        if (!is_post) { slot_send_error(s, BGM4_HTTP_METHOD_NOT_ALLOWED, "POST only"); return; }
+        if (!is_post) { slot_send_error(srv, s, BGM4_HTTP_METHOD_NOT_ALLOWED, "POST only"); return; }
         bgm4_queue_state_t *qs = srv->ctx ? bgm4_daemon_queue(srv->ctx) : NULL;
-        if (!qs) { slot_send_error(s, BGM4_HTTP_SERVICE_UNAVAILABLE, "daemon unavailable"); return; }
+        if (!qs) { slot_send_error(srv, s, BGM4_HTTP_SERVICE_UNAVAILABLE, "daemon unavailable"); return; }
         cJSON *body = parse_json_body(s, 0);
-        if (!body) { slot_send_error(s, BGM4_HTTP_BAD_REQUEST, "invalid json"); return; }
+        if (!body) { slot_send_error(srv, s, BGM4_HTTP_BAD_REQUEST, "invalid json"); return; }
         if (check_request_preconditions(srv, qs, body, s) != 0) {
             cJSON_Delete(body);
             return;
@@ -1648,38 +1702,39 @@ static void dispatch_request(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
         int idx = json_get_int(body, BGM4_JSON_INDEX, -1, &has_idx);
         cJSON_Delete(body);
         if (!has_idx || idx < 0 || bgm4_daemon_cmd_remove_index(srv->ctx, idx) != 0) {
-            slot_send_error(s, BGM4_HTTP_BAD_REQUEST, "invalid index");
+            slot_send_error(srv, s, BGM4_HTTP_BAD_REQUEST, "invalid index");
             return;
         }
-        slot_send_ok(s);
+        slot_send_ok(srv, s);
     } else if (strcmp(t, BGM4_ROUTE_QUEUE_CLEAR) == 0) {
-        if (!is_post) { slot_send_error(s, BGM4_HTTP_METHOD_NOT_ALLOWED, "POST only"); return; }
+        if (!is_post) { slot_send_error(srv, s, BGM4_HTTP_METHOD_NOT_ALLOWED, "POST only"); return; }
         bgm4_queue_state_t *qs = srv->ctx ? bgm4_daemon_queue(srv->ctx) : NULL;
-        if (!qs) { slot_send_error(s, BGM4_HTTP_SERVICE_UNAVAILABLE, "daemon unavailable"); return; }
+        if (!qs) { slot_send_error(srv, s, BGM4_HTTP_SERVICE_UNAVAILABLE, "daemon unavailable"); return; }
         if (check_empty_or_json_preconditions(srv, s) != 0) return;
         (void)bgm4_daemon_cmd_stop(srv->ctx);
         (void)queue_state_clear(qs);
-        slot_send_ok(s);
+        slot_send_ok(srv, s);
     } else if (strcmp(t, BGM4_ROUTE_CACHE_NOTIFY) == 0) {
-        if (!is_post) { slot_send_error(s, BGM4_HTTP_METHOD_NOT_ALLOWED, "POST only"); return; }
+        if (!is_post) { slot_send_error(srv, s, BGM4_HTTP_METHOD_NOT_ALLOWED, "POST only"); return; }
         handle_post_cache_notify(srv, s);
     } else if (strcmp(t, BGM4_ROUTE_SUBSONIC_BROWSE) == 0) {
-        if (!is_post) { slot_send_error(s, BGM4_HTTP_METHOD_NOT_ALLOWED, "POST only"); return; }
+        if (!is_post) { slot_send_error(srv, s, BGM4_HTTP_METHOD_NOT_ALLOWED, "POST only"); return; }
         handle_post_subsonic_browse(srv, s);
     } else {
-        slot_send_error(s, BGM4_HTTP_NOT_FOUND, "not found");
+        slot_send_error(srv, s, BGM4_HTTP_NOT_FOUND, "not found");
     }
+    slot_free_body(srv, s);
 }
 
 static void parse_and_advance_headers(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
     if (memchr(s->hdr_buf, '\0', s->hdr_len) != NULL) {
-        slot_send_error(s, BGM4_HTTP_BAD_REQUEST, "invalid nul byte in headers");
+        slot_send_error(srv, s, BGM4_HTTP_BAD_REQUEST, "invalid nul byte in headers");
         return;
     }
     char *sep = strstr(s->hdr_buf, "\r\n\r\n");
     if (!sep) {
         if (s->hdr_len >= BGM4_IPC_MAX_HEADER_BYTES) {
-            slot_send_error(s, BGM4_HTTP_PAYLOAD_TOO_LARGE, "headers too large");
+            slot_send_error(srv, s, BGM4_HTTP_PAYLOAD_TOO_LARGE, "headers too large");
         }
         return;
     }
@@ -1697,7 +1752,7 @@ static void parse_and_advance_headers(bgm4_ipc_server_t *srv, ipc_client_slot_t 
     char version[16] = { 0 };
     if (sscanf(line, "%15s %511s %15s", s->method, s->target, version) != 3 ||
         s->target[0] != '/' || strncmp(version, "HTTP/1.", 7) != 0) {
-        slot_send_error(s, BGM4_HTTP_BAD_REQUEST, "malformed request line");
+        slot_send_error(srv, s, BGM4_HTTP_BAD_REQUEST, "malformed request line");
         return;
     }
 
@@ -1720,7 +1775,7 @@ static void parse_and_advance_headers(bgm4_ipc_server_t *srv, ipc_client_slot_t 
         if (line[0] == '\0') continue;
         char *colon = strchr(line, ':');
         if (!colon) {
-            slot_send_error(s, BGM4_HTTP_BAD_REQUEST, "malformed header");
+            slot_send_error(srv, s, BGM4_HTTP_BAD_REQUEST, "malformed header");
             return;
         }
         *colon = '\0';
@@ -1741,11 +1796,11 @@ static void parse_and_advance_headers(bgm4_ipc_server_t *srv, ipc_client_slot_t 
         } else if (strcasecmp(name, "Content-Length") == 0) {
             size_t parsed = 0;
             if (parse_content_length(val, &parsed) != 0) {
-                slot_send_error(s, BGM4_HTTP_BAD_REQUEST, "invalid content-length");
+                slot_send_error(srv, s, BGM4_HTTP_BAD_REQUEST, "invalid content-length");
                 return;
             }
             if (has_cl && parsed != cl) {
-                slot_send_error(s, BGM4_HTTP_BAD_REQUEST, "conflicting content-length");
+                slot_send_error(srv, s, BGM4_HTTP_BAD_REQUEST, "conflicting content-length");
                 return;
             }
             has_cl = 1;
@@ -1757,23 +1812,23 @@ static void parse_and_advance_headers(bgm4_ipc_server_t *srv, ipc_client_slot_t 
 
     /* Security checks run strictly before auth/allocation/JSON parsing. */
     if (has_origin) {
-        slot_send_error(s, BGM4_HTTP_FORBIDDEN, "origin header rejected");
+        slot_send_error(srv, s, BGM4_HTTP_FORBIDDEN, "origin header rejected");
         return;
     }
     if (!has_host || !host_ok) {
-        slot_send_error(s, BGM4_HTTP_FORBIDDEN, "invalid host header");
+        slot_send_error(srv, s, BGM4_HTTP_FORBIDDEN, "invalid host header");
         return;
     }
     if (has_te && has_cl) {
-        slot_send_error(s, BGM4_HTTP_BAD_REQUEST, "transfer-encoding with content-length");
+        slot_send_error(srv, s, BGM4_HTTP_BAD_REQUEST, "transfer-encoding with content-length");
         return;
     }
     if (has_te) {
-        slot_send_error(s, BGM4_HTTP_BAD_REQUEST, "transfer-encoding unsupported");
+        slot_send_error(srv, s, BGM4_HTTP_BAD_REQUEST, "transfer-encoding unsupported");
         return;
     }
     if (cl > BGM4_IPC_MAX_BODY_BYTES) {
-        slot_send_error(s, BGM4_HTTP_PAYLOAD_TOO_LARGE, "body too large");
+        slot_send_error(srv, s, BGM4_HTTP_PAYLOAD_TOO_LARGE, "body too large");
         return;
     }
 
@@ -1786,12 +1841,12 @@ static void parse_and_advance_headers(bgm4_ipc_server_t *srv, ipc_client_slot_t 
         need_auth = 1; /* Fail closed: never allow unauthenticated state/queue/library reads. */
     }
     if (need_auth && (srv->token[0] == '\0' || !ct_token_eq(req_token, srv->token))) {
-        slot_send_error(s, BGM4_HTTP_UNAUTHORIZED, "unauthorized");
+        slot_send_error(srv, s, BGM4_HTTP_UNAUTHORIZED, "unauthorized");
         return;
     }
 
     if (extra_len > cl) {
-        slot_send_error(s, BGM4_HTTP_BAD_REQUEST, "unexpected extra body bytes");
+        slot_send_error(srv, s, BGM4_HTTP_BAD_REQUEST, "unexpected extra body bytes");
         return;
     }
 
@@ -1800,14 +1855,13 @@ static void parse_and_advance_headers(bgm4_ipc_server_t *srv, ipc_client_slot_t 
         dispatch_request(srv, s);
         return;
     }
-    if (cl > BGM4_IPC_MAX_BODY_BYTES ||
-        srv->total_body_bytes > BGM4_IPC_MAX_BODY_BYTES - cl) {
-        slot_send_error(s, BGM4_HTTP_SERVICE_UNAVAILABLE, "body budget busy");
+    if (cl > BGM4_IPC_MAX_BODY_BYTES || !ipc_budget_allows(srv, cl)) {
+        slot_send_error(srv, s, BGM4_HTTP_SERVICE_UNAVAILABLE, "body budget busy");
         return;
     }
     s->body_buf = (char *)ipc_calloc(1, cl + 1U, &s->body_used_flex);
     if (!s->body_buf) {
-        slot_send_error(s, BGM4_HTTP_INTERNAL_ERROR, "oom");
+        slot_send_error(srv, s, BGM4_HTTP_INTERNAL_ERROR, "oom");
         return;
     }
     s->body_alloc_bytes = cl;
@@ -2049,7 +2103,7 @@ static void drain_completed_browse(bgm4_ipc_server_t *srv, uint64_t now_ms) {
                 int code = (rc == -EINVAL) ? BGM4_HTTP_BAD_REQUEST :
                            (rc == -ENOTCONN || rc == -ECANCELED) ? BGM4_HTTP_SERVICE_UNAVAILABLE :
                                                                    BGM4_HTTP_INTERNAL_ERROR;
-                slot_send_error(s, code, "subsonic browse failed");
+                slot_send_error(srv, s, code, "subsonic browse failed");
             }
             if (s->fd >= 0 && s->state == SLOT_SEND) {
                 handle_slot_writable(srv, s, now_ms);

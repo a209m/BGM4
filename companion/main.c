@@ -26,6 +26,10 @@ struct bgm4_daemon_ctx {
     _Atomic int shutdown_requested;
     pthread_mutex_t cmd_mu;
     int cmd_mu_inited;
+    pthread_mutex_t meta_mu;
+    int meta_mu_inited;
+    uint64_t last_meta_rev;
+    int resume_after_suspend;
     _Atomic int started;
     _Atomic int stop_timed_out;
     bgm4_queue_state_t *queue;
@@ -102,13 +106,16 @@ static void generate_token_hex(char out[BGM4_TOKEN_HEX_LEN + 1]) {
     out[BGM4_TOKEN_HEX_LEN] = '\0';
 }
 
-static void push_metadata(bgm4_daemon_ctx_t *ctx) {
-    if (!ctx || !ctx->queue || !ctx->music_core) {
+static void push_metadata_snap(bgm4_daemon_ctx_t *ctx, const bgm4_playback_state_t *st) {
+    if (!ctx || !st || !ctx->music_core || !ctx->meta_mu_inited) {
         return;
     }
-    bgm4_playback_state_t st;
-    queue_state_get_snapshot(ctx->queue, &st);
-    music_core_notify_metadata(ctx->music_core, &st);
+    pthread_mutex_lock(&ctx->meta_mu);
+    if (st->state_rev >= ctx->last_meta_rev) {
+        ctx->last_meta_rev = st->state_rev;
+        music_core_notify_metadata(ctx->music_core, st);
+    }
+    pthread_mutex_unlock(&ctx->meta_mu);
 }
 
 static pthread_once_t g_cjson_hooks_once = PTHREAD_ONCE_INIT;
@@ -142,6 +149,13 @@ bgm4_daemon_ctx_t *bgm4_daemon_create(const bgm4_daemon_opts_t *opts) {
         return NULL;
     }
     ctx->cmd_mu_inited = 1;
+    if (pthread_mutex_init(&ctx->meta_mu, NULL) != 0) {
+        pthread_mutex_destroy(&ctx->cmd_mu);
+        free(ctx);
+        bgm4_flex_heap_destroy();
+        return NULL;
+    }
+    ctx->meta_mu_inited = 1;
     atomic_init(&ctx->shutdown_requested, 0);
     atomic_init(&ctx->started, 0);
     atomic_init(&ctx->stop_timed_out, 0);
@@ -334,7 +348,6 @@ int bgm4_daemon_stop(bgm4_daemon_ctx_t *ctx, uint32_t timeout_ms) {
             rc = -ETIMEDOUT;
         }
         if (rc == 0) {
-            (void)unlink(BGM4_TOKEN_PATH);
             atomic_store(&ctx->started, 0);
             atomic_store(&ctx->stop_timed_out, 0);
         } else {
@@ -342,11 +355,15 @@ int bgm4_daemon_stop(bgm4_daemon_ctx_t *ctx, uint32_t timeout_ms) {
         }
     }
 
-    if (ctx->queue) {
+    (void)unlink(BGM4_TOKEN_PATH);
+
+    if (ctx->queue && monotonic_ms() + 150U < deadline) {
         int frc = queue_state_flush_if_dirty(ctx->queue, 1);
         if (frc != 0) {
             bgm4_log(BGM4_LOG_WARN, "final state.json flush failed: %d", frc);
         }
+    } else if (ctx->queue) {
+        bgm4_log(BGM4_LOG_WARN, "skipping final state.json flush near shutdown deadline");
     }
     return rc;
 }
@@ -374,6 +391,7 @@ void bgm4_daemon_destroy(bgm4_daemon_ctx_t *ctx) {
     if (ctx->ring_inited) stream_ring_destroy(&ctx->ring);
     if (ctx->music_core) music_core_destroy(ctx->music_core);
     if (ctx->queue) queue_state_destroy(ctx->queue);
+    if (ctx->meta_mu_inited) pthread_mutex_destroy(&ctx->meta_mu);
     if (ctx->cmd_mu_inited) pthread_mutex_destroy(&ctx->cmd_mu);
     free(ctx);
 }
@@ -407,7 +425,11 @@ int bgm4_daemon_is_shutting_down(const bgm4_daemon_ctx_t *ctx) {
 }
 
 static int cmd_play_track_locked(bgm4_daemon_ctx_t *ctx, const bgm4_track_t *track,
-                                 uint32_t seek_ms) {
+                                 uint32_t seek_ms, bgm4_playback_state_t *out_st,
+                                 int *out_need_push) {
+    if (out_need_push) {
+        *out_need_push = 0;
+    }
     if (atomic_load(&ctx->shutdown_requested)) {
         return -ECANCELED;
     }
@@ -433,14 +455,21 @@ static int cmd_play_track_locked(bgm4_daemon_ctx_t *ctx, const bgm4_track_t *tra
     if (rc != 0) {
         audio_engine_on_track_stop(ctx->audio);
         queue_state_set_status(ctx->queue, BGM4_STATUS_ERROR, "loader submit failed");
-        push_metadata(ctx);
+        if (out_st && out_need_push) {
+            queue_state_get_snapshot(ctx->queue, out_st);
+            *out_need_push = 1;
+        }
         return rc;
     }
-    push_metadata(ctx);
+    if (out_st && out_need_push) {
+        queue_state_get_snapshot(ctx->queue, out_st);
+        *out_need_push = 1;
+    }
     return 0;
 }
 
-static int cmd_stop_locked(bgm4_daemon_ctx_t *ctx) {
+static int cmd_stop_locked(bgm4_daemon_ctx_t *ctx, bgm4_playback_state_t *out_st,
+                           int *out_need_push) {
     uint32_t epoch = stream_ring_reset(&ctx->ring, BGM4_CODEC_UNKNOWN);
     bgm4_loader_cmd_t cmd;
     memset(&cmd, 0, sizeof(cmd));
@@ -451,11 +480,18 @@ static int cmd_stop_locked(bgm4_daemon_ctx_t *ctx) {
     audio_engine_on_track_stop(ctx->audio);
     queue_state_set_status(ctx->queue, BGM4_STATUS_STOPPED, NULL);
     queue_state_set_position(ctx->queue, 0, 0);
-    push_metadata(ctx);
+    if (out_st && out_need_push) {
+        queue_state_get_snapshot(ctx->queue, out_st);
+        *out_need_push = 1;
+    }
     return 0;
 }
 
-static int cmd_next_locked(bgm4_daemon_ctx_t *ctx, int user_initiated) {
+static int cmd_next_locked(bgm4_daemon_ctx_t *ctx, int user_initiated,
+                           bgm4_playback_state_t *out_st, int *out_need_push) {
+    if (out_need_push) {
+        *out_need_push = 0;
+    }
     bgm4_track_t next;
     int has_next = 0;
     int rc = queue_state_advance(ctx->queue, 1, user_initiated, &next, &has_next);
@@ -463,9 +499,9 @@ static int cmd_next_locked(bgm4_daemon_ctx_t *ctx, int user_initiated) {
         return rc;
     }
     if (has_next) {
-        return cmd_play_track_locked(ctx, &next, 0);
+        return cmd_play_track_locked(ctx, &next, 0, out_st, out_need_push);
     }
-    return cmd_stop_locked(ctx);
+    return cmd_stop_locked(ctx, out_st, out_need_push);
 }
 
 int bgm4_daemon_cmd_play_track(bgm4_daemon_ctx_t *ctx, const bgm4_track_t *track,
@@ -473,9 +509,14 @@ int bgm4_daemon_cmd_play_track(bgm4_daemon_ctx_t *ctx, const bgm4_track_t *track
     if (!ctx || !track) {
         return -EINVAL;
     }
+    bgm4_playback_state_t st;
+    int need_push = 0;
     pthread_mutex_lock(&ctx->cmd_mu);
-    int rc = cmd_play_track_locked(ctx, track, seek_ms);
+    int rc = cmd_play_track_locked(ctx, track, seek_ms, &st, &need_push);
     pthread_mutex_unlock(&ctx->cmd_mu);
+    if (need_push) {
+        push_metadata_snap(ctx, &st);
+    }
     return rc;
 }
 
@@ -483,9 +524,14 @@ int bgm4_daemon_cmd_stop(bgm4_daemon_ctx_t *ctx) {
     if (!ctx) {
         return -EINVAL;
     }
+    bgm4_playback_state_t st;
+    int need_push = 0;
     pthread_mutex_lock(&ctx->cmd_mu);
-    int rc = cmd_stop_locked(ctx);
+    int rc = cmd_stop_locked(ctx, &st, &need_push);
     pthread_mutex_unlock(&ctx->cmd_mu);
+    if (need_push) {
+        push_metadata_snap(ctx, &st);
+    }
     return rc;
 }
 
@@ -493,11 +539,26 @@ int bgm4_daemon_cmd_pause(bgm4_daemon_ctx_t *ctx, int paused) {
     if (!ctx) {
         return -EINVAL;
     }
+    bgm4_playback_state_t st;
     pthread_mutex_lock(&ctx->cmd_mu);
+    if (atomic_load(&ctx->shutdown_requested)) {
+        pthread_mutex_unlock(&ctx->cmd_mu);
+        return -ECANCELED;
+    }
+    queue_state_get_snapshot(ctx->queue, &st);
+    if (!st.has_now_playing || st.status == BGM4_STATUS_STOPPED ||
+        st.status == BGM4_STATUS_ERROR) {
+        pthread_mutex_unlock(&ctx->cmd_mu);
+        return -EAGAIN;
+    }
+    if (paused) {
+        ctx->resume_after_suspend = 0;
+    }
     audio_engine_set_paused(ctx->audio, paused ? 1 : 0);
     queue_state_set_status(ctx->queue, paused ? BGM4_STATUS_PAUSED : BGM4_STATUS_PLAYING, NULL);
-    push_metadata(ctx);
+    queue_state_get_snapshot(ctx->queue, &st);
     pthread_mutex_unlock(&ctx->cmd_mu);
+    push_metadata_snap(ctx, &st);
     return 0;
 }
 
@@ -505,9 +566,14 @@ int bgm4_daemon_cmd_next(bgm4_daemon_ctx_t *ctx, int user_initiated) {
     if (!ctx) {
         return -EINVAL;
     }
+    bgm4_playback_state_t st;
+    int need_push = 0;
     pthread_mutex_lock(&ctx->cmd_mu);
-    int rc = cmd_next_locked(ctx, user_initiated);
+    int rc = cmd_next_locked(ctx, user_initiated, &st, &need_push);
     pthread_mutex_unlock(&ctx->cmd_mu);
+    if (need_push) {
+        push_metadata_snap(ctx, &st);
+    }
     return rc;
 }
 
@@ -515,14 +581,20 @@ int bgm4_daemon_cmd_prev(bgm4_daemon_ctx_t *ctx) {
     if (!ctx) {
         return -EINVAL;
     }
+    bgm4_playback_state_t st;
+    int need_push = 0;
     pthread_mutex_lock(&ctx->cmd_mu);
     bgm4_track_t prev;
     int has_prev = 0;
     int rc = queue_state_advance(ctx->queue, -1, 1, &prev, &has_prev);
     if (rc == 0) {
-        rc = has_prev ? cmd_play_track_locked(ctx, &prev, 0) : cmd_stop_locked(ctx);
+        rc = has_prev ? cmd_play_track_locked(ctx, &prev, 0, &st, &need_push)
+                      : cmd_stop_locked(ctx, &st, &need_push);
     }
     pthread_mutex_unlock(&ctx->cmd_mu);
+    if (need_push) {
+        push_metadata_snap(ctx, &st);
+    }
     return rc;
 }
 
@@ -531,6 +603,8 @@ int bgm4_daemon_cmd_seek_checked(bgm4_daemon_ctx_t *ctx, uint32_t pos_ms,
     if (!ctx) {
         return -EINVAL;
     }
+    bgm4_playback_state_t push_st;
+    int need_push = 0;
     pthread_mutex_lock(&ctx->cmd_mu);
     bgm4_playback_state_t st;
     queue_state_get_snapshot(ctx->queue, &st);
@@ -542,9 +616,12 @@ int bgm4_daemon_cmd_seek_checked(bgm4_daemon_ctx_t *ctx, uint32_t pos_ms,
     } else if (st.now_playing.source == BGM4_SOURCE_ICY || st.is_live) {
         rc = -ENOTSUP;
     } else {
-        rc = cmd_play_track_locked(ctx, &st.now_playing, pos_ms);
+        rc = cmd_play_track_locked(ctx, &st.now_playing, pos_ms, &push_st, &need_push);
     }
     pthread_mutex_unlock(&ctx->cmd_mu);
+    if (need_push) {
+        push_metadata_snap(ctx, &push_st);
+    }
     return rc;
 }
 
@@ -563,7 +640,7 @@ int bgm4_daemon_cmd_volume(bgm4_daemon_ctx_t *ctx, int volume) {
         queue_state_get_snapshot(ctx->queue, &st);
         audio_engine_set_volume(ctx->audio, st.volume);
         pthread_mutex_unlock(&ctx->cmd_mu);
-        music_core_notify_metadata(ctx->music_core, &st);
+        push_metadata_snap(ctx, &st);
         return 0;
     }
     pthread_mutex_unlock(&ctx->cmd_mu);
@@ -574,12 +651,18 @@ int bgm4_daemon_cmd_mode(bgm4_daemon_ctx_t *ctx, int shuffle, bgm4_repeat_mode_t
     if (!ctx) {
         return -EINVAL;
     }
+    bgm4_playback_state_t st;
+    int need_push = 0;
     pthread_mutex_lock(&ctx->cmd_mu);
     int rc = queue_state_set_mode(ctx->queue, shuffle, repeat);
     if (rc == 0) {
-        push_metadata(ctx);
+        queue_state_get_snapshot(ctx->queue, &st);
+        need_push = 1;
     }
     pthread_mutex_unlock(&ctx->cmd_mu);
+    if (need_push) {
+        push_metadata_snap(ctx, &st);
+    }
     return rc;
 }
 
@@ -587,6 +670,8 @@ int bgm4_daemon_cmd_remove_index(bgm4_daemon_ctx_t *ctx, int index) {
     if (!ctx || index < 0) {
         return -EINVAL;
     }
+    bgm4_playback_state_t push_st;
+    int need_push = 0;
     pthread_mutex_lock(&ctx->cmd_mu);
     bgm4_playback_state_t st;
     queue_state_get_snapshot(ctx->queue, &st);
@@ -596,12 +681,15 @@ int bgm4_daemon_cmd_remove_index(bgm4_daemon_ctx_t *ctx, int index) {
     if (rc == 0 && removed_current) {
         queue_state_get_snapshot(ctx->queue, &st);
         if (st.has_now_playing && was_active) {
-            (void)cmd_play_track_locked(ctx, &st.now_playing, 0);
+            (void)cmd_play_track_locked(ctx, &st.now_playing, 0, &push_st, &need_push);
         } else {
-            (void)cmd_stop_locked(ctx);
+            (void)cmd_stop_locked(ctx, &push_st, &need_push);
         }
     }
     pthread_mutex_unlock(&ctx->cmd_mu);
+    if (need_push) {
+        push_metadata_snap(ctx, &push_st);
+    }
     return rc;
 }
 
@@ -625,38 +713,117 @@ void bgm4_daemon_on_track_eof(bgm4_daemon_ctx_t *ctx, uint32_t epoch) {
     if (!ctx || atomic_load(&ctx->shutdown_requested)) {
         return;
     }
+    bgm4_playback_state_t st;
+    int need_push = 0;
     pthread_mutex_lock(&ctx->cmd_mu);
     if (!atomic_load(&ctx->shutdown_requested) && epoch == atomic_load(&ctx->ring.epoch)) {
-        (void)cmd_next_locked(ctx, 0);
+        (void)cmd_next_locked(ctx, 0, &st, &need_push);
     }
     pthread_mutex_unlock(&ctx->cmd_mu);
+    if (need_push) {
+        push_metadata_snap(ctx, &st);
+    }
 }
 
 void bgm4_daemon_on_track_error(bgm4_daemon_ctx_t *ctx, uint32_t epoch, const char *err_msg) {
-    if (!ctx) {
+    if (!ctx || atomic_load(&ctx->shutdown_requested)) {
         return;
     }
+    bgm4_playback_state_t st;
+    int need_push = 0;
     pthread_mutex_lock(&ctx->cmd_mu);
-    if (epoch == atomic_load(&ctx->ring.epoch)) {
+    if (!atomic_load(&ctx->shutdown_requested) && epoch == atomic_load(&ctx->ring.epoch)) {
         audio_engine_on_track_stop(ctx->audio);
         queue_state_set_status(ctx->queue, BGM4_STATUS_ERROR, err_msg ? err_msg : "playback error");
-        push_metadata(ctx);
+        queue_state_get_snapshot(ctx->queue, &st);
+        need_push = 1;
     }
     pthread_mutex_unlock(&ctx->cmd_mu);
+    if (need_push) {
+        push_metadata_snap(ctx, &st);
+    }
 }
 
 void bgm4_daemon_on_icy_title(bgm4_daemon_ctx_t *ctx, uint32_t epoch, const char *title) {
     if (!ctx || !title || atomic_load(&ctx->shutdown_requested)) {
         return;
     }
+    bgm4_playback_state_t st;
+    int need_push = 0;
     pthread_mutex_lock(&ctx->cmd_mu);
     if (!atomic_load(&ctx->shutdown_requested) &&
         epoch != 0U &&
         epoch == atomic_load_explicit(&ctx->ring.epoch, memory_order_acquire)) {
         queue_state_set_icy_title(ctx->queue, title);
-        push_metadata(ctx);
+        queue_state_get_snapshot(ctx->queue, &st);
+        need_push = 1;
     }
     pthread_mutex_unlock(&ctx->cmd_mu);
+    if (need_push) {
+        push_metadata_snap(ctx, &st);
+    }
+}
+
+void bgm4_daemon_on_suspend(bgm4_daemon_ctx_t *ctx) {
+    if (!ctx) {
+        return;
+    }
+    bgm4_playback_state_t st;
+    int need_push = 0;
+    pthread_mutex_lock(&ctx->cmd_mu);
+    if (!atomic_load(&ctx->shutdown_requested) && ctx->queue) {
+        queue_state_get_snapshot(ctx->queue, &st);
+        if (st.status == BGM4_STATUS_PLAYING || st.status == BGM4_STATUS_BUFFERING) {
+            ctx->resume_after_suspend = 1;
+            if (ctx->audio) {
+                audio_engine_set_paused(ctx->audio, 1);
+            }
+            queue_state_set_status(ctx->queue, BGM4_STATUS_PAUSED, NULL);
+            queue_state_get_snapshot(ctx->queue, &st);
+            need_push = 1;
+        } else {
+            ctx->resume_after_suspend = 0;
+        }
+    } else {
+        ctx->resume_after_suspend = 0;
+    }
+    pthread_mutex_unlock(&ctx->cmd_mu);
+    if (need_push) {
+        push_metadata_snap(ctx, &st);
+    }
+    if (ctx->queue) {
+        (void)queue_state_flush_if_dirty(ctx->queue, 1);
+    }
+}
+
+void bgm4_daemon_on_resume(bgm4_daemon_ctx_t *ctx) {
+    if (!ctx) {
+        return;
+    }
+    if (ctx->loader) {
+        net_loader_notify_wake(ctx->loader);
+    }
+    bgm4_playback_state_t st;
+    int need_push = 0;
+    pthread_mutex_lock(&ctx->cmd_mu);
+    if (!atomic_load(&ctx->shutdown_requested) && ctx->resume_after_suspend) {
+        ctx->resume_after_suspend = 0;
+        if (ctx->queue) {
+            queue_state_get_snapshot(ctx->queue, &st);
+            if (st.status == BGM4_STATUS_PAUSED && st.has_now_playing) {
+                if (ctx->audio) {
+                    audio_engine_set_paused(ctx->audio, 0);
+                }
+                queue_state_set_status(ctx->queue, BGM4_STATUS_PLAYING, NULL);
+                queue_state_get_snapshot(ctx->queue, &st);
+                need_push = 1;
+            }
+        }
+    }
+    pthread_mutex_unlock(&ctx->cmd_mu);
+    if (need_push) {
+        push_metadata_snap(ctx, &st);
+    }
 }
 
 void bgm4_daemon_notify_ring_space(bgm4_daemon_ctx_t *ctx) {
@@ -728,12 +895,16 @@ void bgm4_daemon_run_event_loop_once(bgm4_daemon_ctx_t *ctx, int timeout_ms) {
                 (void)bgm4_daemon_cmd_prev(ctx);
                 break;
             case BGM4_PANEL_EVENT_SHUFFLE:
-                (void)queue_state_toggle_shuffle(ctx->queue);
-                push_metadata(ctx);
+                if (queue_state_toggle_shuffle(ctx->queue) == 0) {
+                    queue_state_get_snapshot(ctx->queue, &st);
+                    push_metadata_snap(ctx, &st);
+                }
                 break;
             case BGM4_PANEL_EVENT_REPEAT:
-                (void)queue_state_cycle_repeat(ctx->queue);
-                push_metadata(ctx);
+                if (queue_state_cycle_repeat(ctx->queue) == 0) {
+                    queue_state_get_snapshot(ctx->queue, &st);
+                    push_metadata_snap(ctx, &st);
+                }
                 break;
             case BGM4_PANEL_EVENT_VOLUME:
                 (void)bgm4_daemon_cmd_volume(ctx, ev.value);
@@ -751,26 +922,81 @@ void bgm4_daemon_run_event_loop_once(bgm4_daemon_ctx_t *ctx, int timeout_ms) {
 
 #ifndef BGM4_HOST_TEST
 static volatile sig_atomic_t g_sig_terminate = 0;
+static volatile sig_atomic_t g_sig_pipe_wr = -1;
+
+static int set_nonblock_cloexec(int fd) {
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) {
+        return -1;
+    }
+    int fdl = fcntl(fd, F_GETFD, 0);
+    if (fdl < 0 || fcntl(fd, F_SETFD, fdl | FD_CLOEXEC) < 0) {
+        return -1;
+    }
+    return 0;
+}
 
 static void handle_term_signal(int sig) {
+    int saved_errno = errno;
     (void)sig;
     g_sig_terminate = 1;
+    int wr = (int)g_sig_pipe_wr;
+    if (wr >= 0) {
+        unsigned char b = 1;
+        ssize_t r = write(wr, &b, 1);
+        (void)r;
+    }
+    errno = saved_errno;
+}
+
+static void cleanup_signal_pipe(bgm4_daemon_ctx_t *ctx, int sig_pipe[2]) {
+    signal(SIGTERM, SIG_DFL);
+    signal(SIGINT, SIG_DFL);
+    g_sig_pipe_wr = -1;
+    if (ctx && ctx->music_core) {
+        music_core_set_signal_fd(ctx->music_core, -1);
+    }
+    if (sig_pipe[0] >= 0) {
+        close(sig_pipe[0]);
+        sig_pipe[0] = -1;
+    }
+    if (sig_pipe[1] >= 0) {
+        close(sig_pipe[1]);
+        sig_pipe[1] = -1;
+    }
 }
 
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
+
+    int sig_pipe[2] = { -1, -1 };
+    if (pipe(sig_pipe) == 0) {
+        if (set_nonblock_cloexec(sig_pipe[0]) != 0 || set_nonblock_cloexec(sig_pipe[1]) != 0) {
+            close(sig_pipe[0]);
+            close(sig_pipe[1]);
+            sig_pipe[0] = -1;
+            sig_pipe[1] = -1;
+        }
+    }
+    g_sig_pipe_wr = (sig_atomic_t)sig_pipe[1];
     signal(SIGTERM, handle_term_signal);
     signal(SIGINT, handle_term_signal);
 
     bgm4_daemon_ctx_t *ctx = bgm4_daemon_create(NULL);
     if (!ctx) {
+        cleanup_signal_pipe(NULL, sig_pipe);
         return 1;
+    }
+    if (sig_pipe[0] >= 0) {
+        music_core_set_signal_fd(ctx->music_core, sig_pipe[0]);
     }
     if (bgm4_daemon_start(ctx) != 0) {
         if (atomic_load(&ctx->stop_timed_out)) {
             bgm4_log(BGM4_LOG_WARN, "start unwind timed out; exiting fast via _exit(1)");
+            cleanup_signal_pipe(ctx, sig_pipe);
             _exit(1);
         }
+        cleanup_signal_pipe(ctx, sig_pipe);
         bgm4_daemon_destroy(ctx);
         bgm4_flex_heap_destroy();
         return 1;
@@ -783,6 +1009,7 @@ int main(void) {
     }
 
     int stop_rc = bgm4_daemon_stop(ctx, 2200U);
+    cleanup_signal_pipe(ctx, sig_pipe);
     if (stop_rc != 0 || atomic_load(&ctx->stop_timed_out)) {
         bgm4_log(BGM4_LOG_WARN, "shutdown hit deadline (rc=%d); exiting fast via _exit(0)",
                  stop_rc);

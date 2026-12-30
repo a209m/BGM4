@@ -22,6 +22,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifdef __ORBIS__
@@ -42,6 +43,10 @@ struct bgm4_offline_dl {
     bgm4_ipc_client_t *cli;
     pthread_mutex_t mu;
     pthread_cond_t cv;
+    pthread_cond_t exit_cv;
+    int exit_cv_monotonic;
+    int thread_exited;
+    _Atomic int join_timed_out;
     pthread_t thread;
     int thread_started;
     _Atomic int stop_requested;
@@ -123,6 +128,64 @@ static void copy_str(char *dst, size_t dst_sz, const char *src) {
     size_t len = strnlen(src, dst_sz - 1U);
     memcpy(dst, src, len);
     dst[len] = '\0';
+}
+
+static uint32_t fnv1a_32(const char *s) {
+    uint32_t h = 2166136261U;
+    if (!s) return h;
+    for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; ++p) {
+        h ^= (uint32_t)(*p);
+        h *= 16777619U;
+    }
+    return h;
+}
+
+static int is_url_delim(char c) {
+    return isspace((unsigned char)c) || c == '"' || c == '\'' || c == ',' || c == ')';
+}
+
+static void sanitize_error_msg(const char *in, char *out, size_t out_sz) {
+    if (!out || out_sz == 0) return;
+    if (!in) {
+        out[0] = '\0';
+        return;
+    }
+    size_t j = 0;
+    const char *p = in;
+    int in_url = 0;
+    while (*p != '\0' && j + 1U < out_sz) {
+        if (p[0] == ':' && p[1] == '/' && p[2] == '/') {
+            for (int k = 0; k < 3 && j + 1U < out_sz; k++) {
+                out[j++] = *p++;
+            }
+            in_url = 1;
+            const char *auth_end = p;
+            const char *last_at = NULL;
+            while (*auth_end != '\0' && !is_url_delim(*auth_end) &&
+                   *auth_end != '/' && *auth_end != '?' && *auth_end != '#') {
+                if (*auth_end == '@') last_at = auth_end;
+                auth_end++;
+            }
+            if (last_at) {
+                p = last_at + 1;
+            }
+            continue;
+        }
+        if (in_url) {
+            if (*p == '?') {
+                while (*p != '\0' && !is_url_delim(*p)) {
+                    p++;
+                }
+                in_url = 0;
+                continue;
+            }
+            if (is_url_delim(*p)) {
+                in_url = 0;
+            }
+        }
+        out[j++] = *p++;
+    }
+    out[j] = '\0';
 }
 
 static int ends_with(const char *s, const char *suffix) {
@@ -514,9 +577,11 @@ int offline_dl_download_one_sync(bgm4_offline_dl_t *dl, const bgm4_track_t *trac
     char part_path[BGM4_MAX_PATH_LEN];
     unsigned long long part_seq = (unsigned long long)atomic_fetch_add_explicit(
         &g_part_seq, 1ULL, memory_order_relaxed);
-    int fn = snprintf(final_path, sizeof(final_path), "%s/%s.%s", cache_dir, safe_id, ext);
-    int pn = snprintf(part_path, sizeof(part_path), "%s/%s.%s.%ld.%llu.part",
-                      cache_dir, safe_id, ext, (long)getpid(), part_seq);
+    uint32_t id_hash = fnv1a_32(track->id);
+    int fn = snprintf(final_path, sizeof(final_path), "%s/%.120s_%08x.%s",
+                      cache_dir, safe_id, id_hash, ext);
+    int pn = snprintf(part_path, sizeof(part_path), "%s/%.120s_%08x.%s.%ld.%llu.part",
+                      cache_dir, safe_id, id_hash, ext, (long)getpid(), part_seq);
     if (fn < 0 || (size_t)fn >= sizeof(final_path) ||
         pn < 0 || (size_t)pn >= sizeof(part_path)) {
         bgm4_secure_zero(dl_url, sizeof(dl_url));
@@ -661,6 +726,7 @@ int offline_dl_download_one_sync(bgm4_offline_dl_t *dl, const bgm4_track_t *trac
         atomic_load_explicit(&dl->stop_requested, memory_order_acquire)) {
         curl_easy_cleanup(curl);
         bgm4_secure_zero(dl_url, sizeof(dl_url));
+        bgm4_secure_zero(errbuf, sizeof(errbuf));
         close(fd);
         unlink(part_path);
         record_dl_failure(dl, BGM4_DL_CANCELLED, "cancelled");
@@ -671,12 +737,23 @@ int offline_dl_download_one_sync(bgm4_offline_dl_t *dl, const bgm4_track_t *trac
         bgm4_secure_zero(dl_url, sizeof(dl_url));
         close(fd);
         unlink(part_path);
-        const char *msg = (xctx.reject_reason[0] != '\0') ? xctx.reject_reason
-                          : (errbuf[0] != '\0') ? errbuf
-                          : curl_easy_strerror(res);
+        char safe_err[CURL_ERROR_SIZE];
+        safe_err[0] = '\0';
+        const char *msg = NULL;
+        if (xctx.reject_reason[0] != '\0') {
+            msg = xctx.reject_reason;
+        } else if (errbuf[0] != '\0') {
+            sanitize_error_msg(errbuf, safe_err, sizeof(safe_err));
+            msg = safe_err;
+        } else {
+            msg = curl_easy_strerror(res);
+        }
         record_dl_failure(dl, BGM4_DL_ERROR, msg);
+        bgm4_secure_zero(errbuf, sizeof(errbuf));
+        bgm4_secure_zero(safe_err, sizeof(safe_err));
         return (xctx.write_err != 0) ? xctx.write_err : -EIO;
     }
+    bgm4_secure_zero(errbuf, sizeof(errbuf));
     if (is_https) {
         char *eff_url = NULL;
         if (curl_easy_getinfo(curl, CURLINFO_EFFECTIVE_URL, &eff_url) != CURLE_OK ||
@@ -800,27 +877,31 @@ fail_setopt:
 static void *offline_dl_thread(void *arg) {
     bgm4_offline_dl_t *dl = (bgm4_offline_dl_t *)arg;
     bgm4_track_t *trk = (bgm4_track_t *)calloc(1, sizeof(*trk));
-    if (!trk) return NULL;
-
-    for (;;) {
-        pthread_mutex_lock(&dl->mu);
-        while (dl->count == 0 && !atomic_load(&dl->stop_requested)) {
-            pthread_cond_wait(&dl->cv, &dl->mu);
-        }
-        if (atomic_load(&dl->stop_requested)) {
+    if (trk) {
+        for (;;) {
+            pthread_mutex_lock(&dl->mu);
+            while (dl->count == 0 && !atomic_load(&dl->stop_requested)) {
+                pthread_cond_wait(&dl->cv, &dl->mu);
+            }
+            if (atomic_load(&dl->stop_requested)) {
+                pthread_mutex_unlock(&dl->mu);
+                break;
+            }
+            *trk = dl->queue[dl->tail];
+            dl->tail = (dl->tail + 1U) % DL_QUEUE_CAP;
+            dl->count--;
+            dl->snap.queued_count = dl->count;
             pthread_mutex_unlock(&dl->mu);
-            break;
-        }
-        *trk = dl->queue[dl->tail];
-        dl->tail = (dl->tail + 1U) % DL_QUEUE_CAP;
-        dl->count--;
-        dl->snap.queued_count = dl->count;
-        pthread_mutex_unlock(&dl->mu);
 
-        (void)offline_dl_download_one_sync(dl, trk, NULL, 0);
+            (void)offline_dl_download_one_sync(dl, trk, NULL, 0);
+        }
+        free(trk);
     }
 
-    free(trk);
+    pthread_mutex_lock(&dl->mu);
+    dl->thread_exited = 1;
+    pthread_cond_broadcast(&dl->exit_cv);
+    pthread_mutex_unlock(&dl->mu);
     return NULL;
 }
 
@@ -830,6 +911,7 @@ bgm4_offline_dl_t *offline_dl_create(bgm4_ipc_client_t *cli) {
     dl->cli = cli;
     atomic_store(&dl->stop_requested, 0);
     atomic_store(&dl->cancel_gen, 0);
+    atomic_store(&dl->join_timed_out, 0);
     dl->queue = (bgm4_track_t *)calloc(DL_QUEUE_CAP, sizeof(bgm4_track_t));
     if (!dl->queue || pthread_mutex_init(&dl->mu, NULL) != 0) {
         free(dl->queue);
@@ -842,16 +924,37 @@ bgm4_offline_dl_t *offline_dl_create(bgm4_ipc_client_t *cli) {
         free(dl);
         return NULL;
     }
+#if !defined(__ORBIS__) && defined(CLOCK_MONOTONIC)
+    pthread_condattr_t cattr;
+    if (pthread_condattr_init(&cattr) == 0) {
+        if (pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC) == 0 &&
+            pthread_cond_init(&dl->exit_cv, &cattr) == 0) {
+            dl->exit_cv_monotonic = 1;
+        }
+        pthread_condattr_destroy(&cattr);
+    }
+#endif
+    if (!dl->exit_cv_monotonic && pthread_cond_init(&dl->exit_cv, NULL) != 0) {
+        pthread_cond_destroy(&dl->cv);
+        pthread_mutex_destroy(&dl->mu);
+        free(dl->queue);
+        free(dl);
+        return NULL;
+    }
     return dl;
 }
 
 int offline_dl_start(bgm4_offline_dl_t *dl) {
     if (!dl) return -EINVAL;
+    if (atomic_load_explicit(&dl->join_timed_out, memory_order_acquire)) return -EBUSY;
     if (dl->thread_started) return 0;
     pthread_once(&g_curl_init_once, init_curl_global_once);
     (void)bgm4_ensure_dirs();
     (void)offline_dl_sweep_stale_parts(BGM4_CACHE_DIR);
     atomic_store_explicit(&dl->stop_requested, 0, memory_order_release);
+    pthread_mutex_lock(&dl->mu);
+    dl->thread_exited = 0;
+    pthread_mutex_unlock(&dl->mu);
     int rc = bgm4_thread_spawn(&dl->thread, BGM4_DEFAULT_THREAD_STACK,
                                "bgm4_offline_dl", offline_dl_thread, dl);
     if (rc != 0) return rc;
@@ -860,21 +963,54 @@ int offline_dl_start(bgm4_offline_dl_t *dl) {
 }
 
 void offline_dl_stop(bgm4_offline_dl_t *dl) {
-    if (!dl || !dl->thread_started) return;
+    if (!dl) return;
     atomic_store_explicit(&dl->stop_requested, 1, memory_order_release);
     pthread_mutex_lock(&dl->mu);
-    if (dl->snap.status == BGM4_DL_DOWNLOADING) {
-        (void)atomic_fetch_add_explicit(&dl->cancel_gen, 1ULL, memory_order_release);
-    }
+    (void)atomic_fetch_add_explicit(&dl->cancel_gen, 1ULL, memory_order_release);
     pthread_cond_broadcast(&dl->cv);
-    pthread_mutex_unlock(&dl->mu);
-    (void)pthread_join(dl->thread, NULL);
+    if (!dl->thread_started) {
+        pthread_mutex_unlock(&dl->mu);
+        return;
+    }
+    struct timespec deadline;
+    clockid_t clk = dl->exit_cv_monotonic ? CLOCK_MONOTONIC : CLOCK_REALTIME;
+    clock_gettime(clk, &deadline);
+    deadline.tv_sec += 2;
+    int timed_out = 0;
+    while (!dl->thread_exited) {
+        int wrc = pthread_cond_timedwait(&dl->exit_cv, &dl->mu, &deadline);
+        if (wrc == ETIMEDOUT || (wrc != 0 && wrc != EINTR)) {
+            timed_out = !dl->thread_exited;
+            break;
+        }
+    }
+    pthread_t th = dl->thread;
     dl->thread_started = 0;
+    if (timed_out) {
+        atomic_store_explicit(&dl->join_timed_out, 1, memory_order_release);
+    }
+    pthread_mutex_unlock(&dl->mu);
+
+    if (timed_out) {
+        bgm4_log(BGM4_LOG_WARN, "offline_dl_stop timed out waiting for worker exit");
+        return;
+    }
+    (void)pthread_join(th, NULL);
+}
+
+int offline_dl_timed_out(const bgm4_offline_dl_t *dl) {
+    return dl ? atomic_load_explicit(&dl->join_timed_out, memory_order_acquire) : 0;
 }
 
 void offline_dl_destroy(bgm4_offline_dl_t *dl) {
     if (!dl) return;
     offline_dl_stop(dl);
+    if (atomic_load_explicit(&dl->join_timed_out, memory_order_acquire)) {
+        bgm4_log(BGM4_LOG_WARN,
+                 "offline_dl_destroy skipping free after worker stop timeout");
+        return;
+    }
+    pthread_cond_destroy(&dl->exit_cv);
     pthread_cond_destroy(&dl->cv);
     pthread_mutex_destroy(&dl->mu);
     free(dl->queue);

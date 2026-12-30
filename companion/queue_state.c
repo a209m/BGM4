@@ -21,7 +21,8 @@
 #include <unistd.h>
 
 #define BGM4_STATE_FLUSH_DEBOUNCE_MS 1000ULL
-#define BGM4_STATE_MAX_FILE_BYTES    (4U * 1024U * 1024U)
+#define BGM4_POS_FLUSH_DEBOUNCE_MS   12000ULL
+#define BGM4_STATE_MAX_FILE_BYTES    BGM4_IPC_MAX_BODY_BYTES
 #define BGM4_CONFIG_MAX_FILE_BYTES   (512U * 1024U)
 #define BGM4_SCAN_MAX_DEPTH          3
 
@@ -40,6 +41,8 @@ struct bgm4_queue_state {
     bgm4_config_t config;
     int dirty_state;
     uint64_t dirty_since_ms;
+    int dirty_pos;
+    uint64_t dirty_pos_since_ms;
 };
 
 static void *qs_calloc(size_t count, size_t size, int *out_used_flex) {
@@ -151,6 +154,14 @@ static void mark_dirty_locked(bgm4_queue_state_t *qs) {
     if (!qs->dirty_state) {
         qs->dirty_state = 1;
         qs->dirty_since_ms = monotonic_ms();
+    }
+}
+
+static void mark_pos_dirty_locked(bgm4_queue_state_t *qs) {
+    qs->state.state_rev++;
+    if (!qs->dirty_pos) {
+        qs->dirty_pos = 1;
+        qs->dirty_pos_since_ms = monotonic_ms();
     }
 }
 
@@ -1171,28 +1182,39 @@ int queue_state_flush_if_dirty(bgm4_queue_state_t *qs, int force) {
     uint64_t now = monotonic_ms();
 
     pthread_mutex_lock(&qs->mu);
-    if (!qs->dirty_state) {
+    if (!qs->dirty_state && !qs->dirty_pos) {
         pthread_mutex_unlock(&qs->mu);
         pthread_mutex_unlock(&qs->flush_mu);
         pthread_mutex_unlock(&qs->export_mu);
         return 0;
     }
-    if (!force && (now < qs->dirty_since_ms ||
-                   (now - qs->dirty_since_ms) < BGM4_STATE_FLUSH_DEBOUNCE_MS)) {
-        pthread_mutex_unlock(&qs->mu);
-        pthread_mutex_unlock(&qs->flush_mu);
-        pthread_mutex_unlock(&qs->export_mu);
-        return 0;
+    if (!force) {
+        int state_due = (qs->dirty_state && now >= qs->dirty_since_ms &&
+                         (now - qs->dirty_since_ms) >= BGM4_STATE_FLUSH_DEBOUNCE_MS);
+        int pos_due = (qs->dirty_pos && now >= qs->dirty_pos_since_ms &&
+                       (now - qs->dirty_pos_since_ms) >= BGM4_POS_FLUSH_DEBOUNCE_MS);
+        if (!state_due && !pos_due) {
+            pthread_mutex_unlock(&qs->mu);
+            pthread_mutex_unlock(&qs->flush_mu);
+            pthread_mutex_unlock(&qs->export_mu);
+            return 0;
+        }
     }
-    if (qs->state.state_rev <= qs->last_flushed_rev && !force) {
+    if (!force && qs->state.state_rev <= qs->last_flushed_rev) {
         qs->dirty_state = 0;
         qs->dirty_since_ms = 0;
+        qs->dirty_pos = 0;
+        qs->dirty_pos_since_ms = 0;
         pthread_mutex_unlock(&qs->mu);
         pthread_mutex_unlock(&qs->flush_mu);
         pthread_mutex_unlock(&qs->export_mu);
         return 0;
     }
     uint64_t snap_rev = qs->state.state_rev;
+    int had_state = qs->dirty_state;
+    uint64_t snap_state_since = qs->dirty_since_ms;
+    int had_pos = qs->dirty_pos;
+    uint64_t snap_pos_since = qs->dirty_pos_since_ms;
 
     json_sb_t sb;
     memset(&sb, 0, sizeof(sb));
@@ -1232,9 +1254,25 @@ int queue_state_flush_if_dirty(bgm4_queue_state_t *qs, int force) {
         if (qs->state.state_rev == snap_rev) {
             qs->dirty_state = 0;
             qs->dirty_since_ms = 0;
+            qs->dirty_pos = 0;
+            qs->dirty_pos_since_ms = 0;
         } else {
+            uint64_t done_ms = monotonic_ms();
+            if (had_state && qs->dirty_state && qs->dirty_since_ms == snap_state_since) {
+                qs->dirty_since_ms = done_ms;
+            }
+            if (had_pos && qs->dirty_pos && qs->dirty_pos_since_ms == snap_pos_since) {
+                qs->dirty_pos_since_ms = done_ms;
+            }
+        }
+    } else {
+        if (had_state && !qs->dirty_state) {
             qs->dirty_state = 1;
-            qs->dirty_since_ms = monotonic_ms();
+            qs->dirty_since_ms = snap_state_since;
+        }
+        if (had_pos && !qs->dirty_pos) {
+            qs->dirty_pos = 1;
+            qs->dirty_pos_since_ms = snap_pos_since;
         }
     }
     pthread_mutex_unlock(&qs->mu);
@@ -1464,10 +1502,11 @@ void queue_state_set_position(bgm4_queue_state_t *qs, uint32_t pos_ms, uint32_t 
         return;
     }
     pthread_mutex_lock(&qs->mu);
-    int changed = 0;
+    int pos_changed = 0;
+    int dur_changed = 0;
     if (qs->state.position_ms != pos_ms) {
         qs->state.position_ms = pos_ms;
-        changed = 1;
+        pos_changed = 1;
     }
     if (dur_ms > 0 && qs->state.duration_ms != dur_ms) {
         qs->state.duration_ms = dur_ms;
@@ -1477,10 +1516,12 @@ void queue_state_set_position(bgm4_queue_state_t *qs, uint32_t pos_ms, uint32_t 
                 qs->tracks[qs->state.current_index].duration_ms = dur_ms;
             }
         }
-        changed = 1;
+        dur_changed = 1;
     }
-    if (changed) {
+    if (dur_changed) {
         mark_dirty_locked(qs);
+    } else if (pos_changed) {
+        mark_pos_dirty_locked(qs);
     }
     pthread_mutex_unlock(&qs->mu);
 }
@@ -1885,4 +1926,18 @@ int queue_state_update_config(bgm4_queue_state_t *qs, const bgm4_config_t *cfg, 
     bgm4_secure_zero(snap, sizeof(*snap));
     free(snap);
     return rc;
+}
+
+void queue_state_bulk_lock(bgm4_queue_state_t *qs) {
+    if (!qs) {
+        return;
+    }
+    pthread_mutex_lock(&qs->export_mu);
+}
+
+void queue_state_bulk_unlock(bgm4_queue_state_t *qs) {
+    if (!qs) {
+        return;
+    }
+    pthread_mutex_unlock(&qs->export_mu);
 }

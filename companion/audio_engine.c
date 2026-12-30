@@ -12,6 +12,10 @@
 #define MA_NO_DEVICE_IO
 #define MA_NO_THREADING
 #define MA_NO_GENERATION
+#define MA_NO_ENGINE
+#define MA_NO_NODE_GRAPH
+#define MA_NO_RESOURCE_MANAGER
+#define MA_NO_ENCODING
 #include <miniaudio.h>
 
 #define AE_WAIT_SLICE_NS        (15L * 1000L * 1000L)
@@ -70,14 +74,9 @@ struct bgm4_audio_engine {
     uint64_t stream_pos;
     uint64_t ring_base_pos;
     int in_probe;
+    int in_initial_seek;
+    int probe_overflow;
 };
-
-static int flex_heap_is_ready(void) {
-    bgm4_heap_stats_t st;
-    memset(&st, 0, sizeof(st));
-    bgm4_heap_stats(&st);
-    return st.budget_bytes != 0;
-}
 
 static void *ae_zalloc(size_t size, int use_flex) {
     if (use_flex) {
@@ -172,7 +171,7 @@ int stream_ring_init(bgm4_stream_ring_t *r) {
         return -EINVAL;
     }
     memset(r, 0, sizeof(*r));
-    int use_flex = flex_heap_is_ready();
+    int use_flex = bgm4_flex_heap_is_ready();
     r->used_flex = use_flex;
 
     r->cap = BGM4_STREAM_RING_BYTES;
@@ -206,6 +205,7 @@ int stream_ring_init(bgm4_stream_ring_t *r) {
     atomic_init(&r->eof, 0);
     atomic_init(&r->aborted, 0);
     atomic_init(&r->epoch, 1U);
+    atomic_init(&r->seek_fallback_epoch, 0U);
     atomic_init(&r->codec_hint, (int)BGM4_CODEC_UNKNOWN);
     atomic_init(&r->total_bytes_pushed, 0ULL);
     atomic_init(&r->curl_paused_waiting, 0);
@@ -240,6 +240,7 @@ uint32_t stream_ring_reset(bgm4_stream_ring_t *r, int codec_hint) {
     atomic_store_explicit(&r->probe_filled, 0U, memory_order_release);
     atomic_store_explicit(&r->eof, 0, memory_order_release);
     atomic_store_explicit(&r->aborted, 0, memory_order_release);
+    atomic_store_explicit(&r->seek_fallback_epoch, 0U, memory_order_release);
     atomic_store_explicit(&r->total_bytes_pushed, 0ULL, memory_order_release);
     atomic_store_explicit(&r->curl_paused_waiting, 0, memory_order_release);
     atomic_store_explicit(&r->codec_hint, codec_hint, memory_order_release);
@@ -645,7 +646,7 @@ static ma_result audio_engine_on_read(ma_decoder *pDecoder, void *pBufferOut,
             memcpy(out + total_read, r->probe + (size_t)ae->stream_pos, chunk);
             ae->stream_pos += (uint64_t)chunk;
             total_read += chunk;
-            if (!ae->in_probe) {
+            if (!ae->in_probe && !ae->in_initial_seek) {
                 notify = ae_advance_tail_locked(ae, ae->stream_pos, &prev_free, &new_free);
             }
             pthread_mutex_unlock(&r->wait_mu);
@@ -662,11 +663,7 @@ static ma_result audio_engine_on_read(ma_decoder *pDecoder, void *pBufferOut,
             ring_copy_out(r, tail + off, out + total_read, chunk);
             ae->stream_pos += (uint64_t)chunk;
             total_read += chunk;
-            uint32_t used = head - tail;
-            if (used > r->cap) {
-                used = r->cap;
-            }
-            if (!ae->in_probe || used > (r->cap - r->probe_cap)) {
+            if (!ae->in_probe && !ae->in_initial_seek) {
                 notify = ae_advance_tail_locked(ae, ae->stream_pos, &prev_free, &new_free);
             }
             pthread_mutex_unlock(&r->wait_mu);
@@ -682,12 +679,35 @@ static ma_result audio_engine_on_read(ma_decoder *pDecoder, void *pBufferOut,
         }
 
         int eof = atomic_load_explicit(&r->eof, memory_order_acquire);
+        if (ae->in_probe && !eof) {
+            uint32_t used = head - tail;
+            if (used > r->cap) {
+                used = r->cap;
+            }
+            if (ae->stream_pos >= ring_end && used >= r->cap) {
+                ae->probe_overflow = 1;
+                pthread_mutex_unlock(&r->wait_mu);
+                return MA_ERROR;
+            }
+        }
+        /* Soft-retain recent half-ring during initial seek so backward seek works
+         * while forward seeks beyond the ring still slide r->tail cleanly. */
+        if (ae->in_initial_seek && !eof) {
+            uint64_t keep = (uint64_t)(r->cap / 2U);
+            if (ae->stream_pos > ae->ring_base_pos + keep) {
+                notify = ae_advance_tail_locked(ae, ae->stream_pos - keep, &prev_free, &new_free);
+            }
+        }
         pthread_mutex_unlock(&r->wait_mu);
+        if (notify) {
+            ae_maybe_notify_ring_space(ae, prev_free, new_free);
+        }
         if (eof) {
             break;
         }
 
-        if (!ae->in_probe && !atomic_load_explicit(&ae->paused, memory_order_acquire) &&
+        if (!ae->in_probe && !ae->in_initial_seek &&
+            !atomic_load_explicit(&ae->paused, memory_order_acquire) &&
             !counted_underrun) {
             atomic_fetch_add_explicit(&ae->underrun_count, 1, memory_order_relaxed);
             counted_underrun = 1;
@@ -787,6 +807,7 @@ static ma_result audio_engine_on_seek(ma_decoder *pDecoder, ma_int64 byteOffset,
     pthread_mutex_unlock(&r->wait_mu);
 
     /* Forward seek past buffered data (e.g., large ID3v2 tag skip on stream). */
+    uint64_t orig_pos = ae->stream_pos;
     while (ae->stream_pos < utarget) {
         if (ae_is_cancelled(ae)) {
             return MA_BAD_SEEK;
@@ -807,7 +828,7 @@ static ma_result audio_engine_on_seek(ma_decoder *pDecoder, ma_int64 byteOffset,
         }
         if (utarget <= ring_end) {
             ae->stream_pos = utarget;
-            if (!ae->in_probe || used > (r->cap - r->probe_cap)) {
+            if (!ae->in_probe && !ae->in_initial_seek) {
                 notify = ae_advance_tail_locked(ae, ae->stream_pos, &prev_free, &new_free);
             }
             pthread_mutex_unlock(&r->wait_mu);
@@ -818,16 +839,31 @@ static ma_result audio_engine_on_seek(ma_decoder *pDecoder, ma_int64 byteOffset,
         }
         if (ring_end > ae->stream_pos) {
             ae->stream_pos = ring_end;
-            if (!ae->in_probe || used > (r->cap - r->probe_cap)) {
+            if (!ae->in_probe && !ae->in_initial_seek) {
                 notify = ae_advance_tail_locked(ae, ae->stream_pos, &prev_free, &new_free);
             }
         }
         int eof_now = atomic_load_explicit(&r->eof, memory_order_acquire);
+        if (ae->in_initial_seek && !eof_now && ae->stream_pos >= ring_end) {
+            uint64_t keep = (uint64_t)(r->cap / 2U);
+            if (ae->stream_pos > ae->ring_base_pos + keep) {
+                notify = ae_advance_tail_locked(ae, ae->stream_pos - keep, &prev_free, &new_free);
+            }
+        }
+        if (ae->in_probe && !eof_now && ae->stream_pos >= ring_end && used >= r->cap) {
+            ae->probe_overflow = 1;
+            ae->stream_pos = orig_pos;
+            pthread_mutex_unlock(&r->wait_mu);
+            return MA_BAD_SEEK;
+        }
         pthread_mutex_unlock(&r->wait_mu);
         if (notify) {
             ae_maybe_notify_ring_space(ae, prev_free, new_free);
         }
         if (eof_now) {
+            if (ae->in_probe) {
+                ae->stream_pos = orig_pos;
+            }
             return MA_BAD_SEEK;
         }
         ae_wait_ring_15ms(ae, 1);
@@ -838,6 +874,7 @@ static ma_result audio_engine_on_seek(ma_decoder *pDecoder, ma_int64 byteOffset,
 /* ---- T2 worker thread ---- */
 
 static void ae_close_decoder(bgm4_audio_engine_t *ae) {
+    ae->in_initial_seek = 0;
     if (ae->decoder_open) {
         ma_decoder_uninit(&ae->decoder);
         ae->decoder_open = 0;
@@ -890,6 +927,8 @@ static void ae_consume_pending_cmd(bgm4_audio_engine_t *ae) {
     ae->stream_pos = 0ULL;
     ae->ring_base_pos = 0ULL;
     ae->in_probe = 1;
+    ae->in_initial_seek = 0;
+    ae->probe_overflow = 0;
     ae->state = AE_STATE_INIT_DECODER;
 }
 
@@ -961,17 +1000,70 @@ static void ae_step_init_decoder(bgm4_audio_engine_t *ae) {
         }
         return;
     }
+    if (mr != MA_SUCCESS && cfg.encodingFormat != ma_encoding_format_unknown &&
+        !ae->probe_overflow) {
+        if (ae_handle_cancel_or_abort(ae)) {
+            return;
+        }
+        ae->stream_pos = 0ULL;
+        cfg.encodingFormat = ma_encoding_format_unknown;
+        mr = ma_decoder_init(audio_engine_on_read, audio_engine_on_seek,
+                             ae, &cfg, &ae->decoder);
+        if (ae_handle_cancel_or_abort(ae)) {
+            if (mr == MA_SUCCESS) {
+                ma_decoder_uninit(&ae->decoder);
+            }
+            return;
+        }
+    }
     if (mr != MA_SUCCESS) {
+        const char *err = ae->probe_overflow ? "header exceeds probe buffer"
+                                             : ma_result_description(mr);
         bgm4_log(BGM4_LOG_ERROR, "audio_engine: decoder init failed epoch=%u codec=%d: %s",
-                 ae->active_epoch, (int)codec, ma_result_description(mr));
+                 ae->active_epoch, (int)codec, err);
         ae->state = AE_STATE_IDLE;
-        ae_report_error(ae, ma_result_description(mr));
+        ae_report_error(ae, err);
         return;
     }
 
     ae->decoder_open = 1;
     ae->in_probe = 0;
 
+    if (ae->base_pos_ms > 0U &&
+        atomic_load_explicit(&r->seek_fallback_epoch, memory_order_acquire) == ae->active_epoch) {
+        ae->base_pos_ms = 0U;
+        if (ae->ctx) {
+            bgm4_daemon_on_position(ae->ctx, ae->active_epoch, 0U);
+        }
+    }
+
+    uint32_t pf = atomic_load_explicit(&r->probe_filled, memory_order_acquire);
+    int is_wav_or_flac =
+        (codec == BGM4_CODEC_WAV || codec == BGM4_CODEC_FLAC) ||
+        (r->probe && pf >= 12U &&
+         memcmp(r->probe, "RIFF", 4) == 0 && memcmp(r->probe + 8, "WAVE", 4) == 0) ||
+        (r->probe && pf >= 4U && memcmp(r->probe, "fLaC", 4) == 0);
+
+    if (ae->base_pos_ms > 0U && is_wav_or_flac) {
+        ma_uint64 target_frame =
+            ((ma_uint64)ae->base_pos_ms * (ma_uint64)BGM4_AUDIO_SAMPLE_RATE) / 1000ULL;
+        ae->in_initial_seek = 1;
+        ma_result sr = ma_decoder_seek_to_pcm_frame(&ae->decoder, target_frame);
+        ae->in_initial_seek = 0;
+        if (ae_handle_cancel_or_abort(ae)) {
+            return;
+        }
+        if (sr != MA_SUCCESS) {
+            bgm4_log(BGM4_LOG_WARN,
+                     "audio_engine: initial seek failed epoch=%u target_ms=%u: %s",
+                     ae->active_epoch, ae->base_pos_ms, ma_result_description(sr));
+            ae->base_pos_ms = 0U;
+            if (ae->ctx) {
+                bgm4_daemon_on_position(ae->ctx, ae->active_epoch, 0U);
+            }
+        }
+    }
+    /* Release buffered stream bytes after seeking (preserves [0, stream_pos) for dr_flac backward seek). */
     ae_advance_tail(ae, ae->stream_pos);
 
     if (ae->ctx && !atomic_load_explicit(&ae->paused, memory_order_acquire)) {
@@ -1036,6 +1128,11 @@ static void ae_step_decode(bgm4_audio_engine_t *ae) {
         if (ae->ctx && (ae->decoded_frames - ae->last_pos_report_frames) >= AE_POS_REPORT_FRAMES) {
             if (!ae_is_cancelled(ae) &&
                 atomic_load_explicit(&ae->ring->epoch, memory_order_acquire) == ae->active_epoch) {
+                if (ae->base_pos_ms > 0U &&
+                    atomic_load_explicit(&ae->ring->seek_fallback_epoch, memory_order_acquire) ==
+                        ae->active_epoch) {
+                    ae->base_pos_ms = 0U;
+                }
                 uint32_t pos_ms = ae->base_pos_ms +
                     (uint32_t)((ae->decoded_frames * 1000ULL) / BGM4_AUDIO_SAMPLE_RATE);
                 bgm4_daemon_on_position(ae->ctx, ae->active_epoch, pos_ms);
@@ -1113,7 +1210,7 @@ bgm4_audio_engine_t *audio_engine_create(bgm4_daemon_ctx_t *ctx, bgm4_stream_rin
     if (!ring) {
         return NULL;
     }
-    int use_flex = flex_heap_is_ready();
+    int use_flex = bgm4_flex_heap_is_ready();
     bgm4_audio_engine_t *ae = (bgm4_audio_engine_t *)ae_zalloc(sizeof(*ae), use_flex);
     if (!ae) {
         return NULL;

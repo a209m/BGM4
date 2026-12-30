@@ -7,6 +7,7 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -70,6 +71,92 @@ static uint8_t *make_test_wav(uint32_t frames, uint32_t sr, size_t *out_len) {
     }
     *out_len = total;
     return w;
+}
+
+static uint8_t flac_crc8(const uint8_t *data, size_t len) {
+    uint8_t crc = 0U;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= data[i];
+        for (int b = 0; b < 8; b++) {
+            unsigned int u = (unsigned int)crc << 1;
+            crc = (uint8_t)((crc & 0x80U) ? (u ^ 0x07U) : u);
+        }
+    }
+    return crc;
+}
+
+static uint16_t flac_crc16(const uint8_t *data, size_t len) {
+    uint16_t crc = 0U;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= (uint16_t)((uint16_t)data[i] << 8);
+        for (int b = 0; b < 8; b++) {
+            unsigned int u = (unsigned int)crc << 1;
+            crc = (uint16_t)((crc & 0x8000U) ? (u ^ 0x8005U) : u);
+        }
+    }
+    return crc;
+}
+
+static uint8_t *make_test_flac_large_header(uint32_t num_frames, uint32_t pad_bytes,
+                                            size_t *out_len) {
+    const uint32_t bs = 4096U;
+    const uint32_t sr = 48000U;
+    const uint64_t total_samples = (uint64_t)num_frames * (uint64_t)bs;
+    const size_t frame_bytes = 6U + 2U * (1U + (size_t)bs * 2U) + 2U;
+    const size_t total = 4U + 4U + 34U + 4U + (size_t)pad_bytes +
+                         (size_t)num_frames * frame_bytes;
+    uint8_t *buf = (uint8_t *)calloc(1, total);
+    assert(buf != NULL);
+
+    size_t p = 0;
+    memcpy(buf + p, "fLaC", 4);
+    p += 4;
+    /* STREAMINFO (non-last, length 34) */
+    buf[p++] = 0x00; buf[p++] = 0x00; buf[p++] = 0x00; buf[p++] = 0x22;
+    buf[p++] = (uint8_t)(bs >> 8); buf[p++] = (uint8_t)(bs & 0xFFU);
+    buf[p++] = (uint8_t)(bs >> 8); buf[p++] = (uint8_t)(bs & 0xFFU);
+    p += 6; /* min/max frame size = 0 */
+    buf[p++] = (uint8_t)((sr >> 12) & 0xFFU);
+    buf[p++] = (uint8_t)((sr >> 4) & 0xFFU);
+    buf[p++] = (uint8_t)(((sr & 0x0FU) << 4) | (1U << 1) | 0U);
+    buf[p++] = (uint8_t)((15U << 4) | ((total_samples >> 32) & 0x0FU));
+    buf[p++] = (uint8_t)((total_samples >> 24) & 0xFFU);
+    buf[p++] = (uint8_t)((total_samples >> 16) & 0xFFU);
+    buf[p++] = (uint8_t)((total_samples >> 8) & 0xFFU);
+    buf[p++] = (uint8_t)(total_samples & 0xFFU);
+    p += 16; /* MD5 = 0 */
+    /* PADDING (last metadata block, no SEEKTABLE) */
+    buf[p++] = 0x81;
+    buf[p++] = (uint8_t)((pad_bytes >> 16) & 0xFFU);
+    buf[p++] = (uint8_t)((pad_bytes >> 8) & 0xFFU);
+    buf[p++] = (uint8_t)(pad_bytes & 0xFFU);
+    p += pad_bytes;
+
+    for (uint32_t fi = 0; fi < num_frames; fi++) {
+        size_t fstart = p;
+        assert(fi < 128U);
+        buf[p++] = 0xFF;
+        buf[p++] = 0xF8; /* fixed blocksize */
+        buf[p++] = 0xCA; /* bs=4096, sr=48000 */
+        buf[p++] = 0x18; /* 2ch, 16-bit */
+        buf[p++] = (uint8_t)fi;
+        buf[p] = flac_crc8(buf + fstart, 5U);
+        p++;
+        for (int ch = 0; ch < 2; ch++) {
+            buf[p++] = 0x02; /* VERBATIM subframe, 0 wasted bits */
+            for (uint32_t s = 0; s < bs; s++) {
+                int16_t v = (int16_t)((int32_t)((fi * bs + s) % 256U) * 64 - 8192);
+                buf[p++] = (uint8_t)(((uint16_t)v >> 8) & 0xFFU);
+                buf[p++] = (uint8_t)((uint16_t)v & 0xFFU);
+            }
+        }
+        uint16_t c16 = flac_crc16(buf + fstart, p - fstart);
+        buf[p++] = (uint8_t)(c16 >> 8);
+        buf[p++] = (uint8_t)(c16 & 0xFFU);
+    }
+    assert(p == total);
+    *out_len = total;
+    return buf;
 }
 
 typedef struct {
@@ -247,6 +334,8 @@ static void test_daemon_audio_backpressure_and_shutdown(const char *root) {
     bgm4_daemon_ctx_t *ctx = bgm4_daemon_create(&opts);
     assert(ctx != NULL);
     assert(bgm4_daemon_start(ctx) == 0);
+    /* Pausing while queue is empty/stopped must fail with -EAGAIN. */
+    assert(bgm4_daemon_cmd_pause(ctx, 1) == -EAGAIN);
 
     bgm4_track_t t;
     memset(&t, 0, sizeof(t));
@@ -255,6 +344,7 @@ static void test_daemon_audio_backpressure_and_shutdown(const char *root) {
     t.source = BGM4_SOURCE_LOCAL;
     t.codec = BGM4_CODEC_WAV;
     strncpy(t.local_path, wav_path, sizeof(t.local_path) - 1);
+    assert(queue_state_replace(bgm4_daemon_queue(ctx), &t, 1, 0, NULL) == 0);
     assert(bgm4_daemon_cmd_play_track(ctx, &t, 0) == 0);
 
     uint64_t deadline = now_ms() + 1500;
@@ -264,6 +354,69 @@ static void test_daemon_audio_backpressure_and_shutdown(const char *root) {
     }
     assert(atomic_load(&sink.frames_written) >= 2048);
 
+    /* Seek >512 KiB into local WAV (768,044 B > 524,288 B ring; seek to 3000 ms = 576,044 B) */
+    size_t big_wav_len = 0;
+    uint8_t *big_wav = make_test_wav(192000, 48000, &big_wav_len);
+    assert(big_wav != NULL && big_wav_len > BGM4_STREAM_RING_BYTES);
+    char seek_wav_path[320];
+    snprintf(seek_wav_path, sizeof(seek_wav_path), "%s/cache/seek_big.wav", root);
+    assert(bgm4_atomic_write_file(seek_wav_path, big_wav, big_wav_len, 0644) == 0);
+    free(big_wav);
+    atomic_store(&sink.frames_written, 0);
+    bgm4_track_t seek_t;
+    memset(&seek_t, 0, sizeof(seek_t));
+    strcpy(seek_t.id, "seekbig");
+    strcpy(seek_t.title, "SeekBig");
+    seek_t.source = BGM4_SOURCE_LOCAL;
+    seek_t.codec = BGM4_CODEC_WAV;
+    seek_t.duration_ms = 4000;
+    strncpy(seek_t.local_path, seek_wav_path, sizeof(seek_t.local_path) - 1);
+    assert(queue_state_replace(bgm4_daemon_queue(ctx), &seek_t, 1, 0, NULL) == 0);
+    assert(bgm4_daemon_cmd_play_track(ctx, &seek_t, 3000) == 0);
+    deadline = now_ms() + 3000;
+    bgm4_playback_state_t seek_st;
+    memset(&seek_st, 0, sizeof(seek_st));
+    do {
+        queue_state_get_snapshot(bgm4_daemon_queue(ctx), &seek_st);
+        if (seek_st.status == BGM4_STATUS_STOPPED || seek_st.status == BGM4_STATUS_ERROR) break;
+        struct timespec sts = { 0, 10000000L };
+        nanosleep(&sts, NULL);
+    } while (now_ms() < deadline);
+    assert(seek_st.status == BGM4_STATUS_STOPPED);
+    int fw = atomic_load(&sink.frames_written);
+    assert(fw >= 40000 && fw <= 56000);
+
+    /* Initial seek into FLAC with >64 KiB PADDING header (no SEEKTABLE) retains ring bytes */
+    size_t flac_len = 0;
+    uint8_t *flac_data = make_test_flac_large_header(12U, 80U * 1024U, &flac_len);
+    assert(flac_data != NULL && flac_len > 81920U && flac_len < BGM4_STREAM_RING_BYTES);
+    char flac_path[320];
+    snprintf(flac_path, sizeof(flac_path), "%s/cache/flac_big_hdr.flac", root);
+    assert(bgm4_atomic_write_file(flac_path, flac_data, flac_len, 0644) == 0);
+    free(flac_data);
+    atomic_store(&sink.frames_written, 0);
+    bgm4_track_t flac_t;
+    memset(&flac_t, 0, sizeof(flac_t));
+    strcpy(flac_t.id, "flacbig");
+    strcpy(flac_t.title, "FlacBigHdr");
+    flac_t.source = BGM4_SOURCE_LOCAL;
+    flac_t.codec = BGM4_CODEC_FLAC;
+    flac_t.duration_ms = 1024;
+    strncpy(flac_t.local_path, flac_path, sizeof(flac_t.local_path) - 1);
+    assert(queue_state_replace(bgm4_daemon_queue(ctx), &flac_t, 1, 0, NULL) == 0);
+    assert(bgm4_daemon_cmd_play_track(ctx, &flac_t, 500U) == 0);
+    deadline = now_ms() + 3000;
+    memset(&seek_st, 0, sizeof(seek_st));
+    do {
+        queue_state_get_snapshot(bgm4_daemon_queue(ctx), &seek_st);
+        if (seek_st.status == BGM4_STATUS_STOPPED || seek_st.status == BGM4_STATUS_ERROR) break;
+        struct timespec fts = { 0, 10000000L };
+        nanosleep(&fts, NULL);
+    } while (now_ms() < deadline);
+    assert(seek_st.status == BGM4_STATUS_STOPPED);
+    int flac_fw = atomic_load(&sink.frames_written);
+    assert(flac_fw >= 20000 && flac_fw <= 30000);
+
     /* Trigger backpressure route while audio is paused so 512 KB ring fills & triggers CURL_WRITEFUNC_PAUSE */
     bgm4_track_t bp_t;
     memset(&bp_t, 0, sizeof(bp_t));
@@ -271,6 +424,7 @@ static void test_daemon_audio_backpressure_and_shutdown(const char *root) {
     bp_t.source = BGM4_SOURCE_ICY;
     bp_t.codec = BGM4_CODEC_WAV;
     strcpy(bp_t.url, "https://backpressure.example/stream");
+    assert(queue_state_replace(bgm4_daemon_queue(ctx), &bp_t, 1, 0, NULL) == 0);
     assert(bgm4_daemon_cmd_play_track(ctx, &bp_t, 0) == 0);
     assert(bgm4_daemon_cmd_pause(ctx, 1) == 0);
     uint64_t bp_deadline = now_ms() + 2000;
@@ -299,9 +453,19 @@ static void test_daemon_audio_backpressure_and_shutdown(const char *root) {
     strcpy(icy_t.id, "icy1");
     icy_t.source = BGM4_SOURCE_ICY;
     strcpy(icy_t.url, "https://stalled.example/live");
+    assert(queue_state_replace(bgm4_daemon_queue(ctx), &icy_t, 1, 0, NULL) == 0);
     assert(bgm4_daemon_cmd_play_track(ctx, &icy_t, 0) == 0);
     struct timespec ts = { 0, 50000000L };
     nanosleep(&ts, NULL);
+
+    /* Suspend/resume hooks pause and resume active stream deterministically (no EOF race). */
+    bgm4_playback_state_t srst;
+    bgm4_daemon_on_suspend(ctx);
+    queue_state_get_snapshot(bgm4_daemon_queue(ctx), &srst);
+    assert(srst.status == BGM4_STATUS_PAUSED);
+    bgm4_daemon_on_resume(ctx);
+    queue_state_get_snapshot(bgm4_daemon_queue(ctx), &srst);
+    assert(srst.status == BGM4_STATUS_PLAYING);
 
     /* Confirm MusicPanel TERMINATE path shuts down well under 2.5s */
     music_core_inject_event(bgm4_daemon_music_core(ctx), BGM4_PANEL_EVENT_TERMINATE, 0);
@@ -619,6 +783,7 @@ static void test_net_loader_errors_retry_and_wake(void) {
     assert(st.status == BGM4_STATUS_ERROR && strstr(st.last_error, "vorbis") != NULL);
 
     /* 3d. Non-ICY mid-track resume rejects HTTP 200 when 206 is required */
+    assert(bgm4_daemon_cmd_stop(ctx) == 0);
     mock_curl_reset();
     assert(mock_curl_add_route_ex("resume200.example", "HTTP/1.1 200 OK\r\n\r\n",
                                   wav, 4096U, 200, 2048, 0, CURLE_RECV_ERROR, 1, NULL) == 0);
@@ -648,7 +813,6 @@ static void test_net_loader_errors_retry_and_wake(void) {
                                   wav, wav_len, 200, 4096, 0, CURLE_RECV_ERROR, 1, NULL) == 0);
     assert(mock_curl_add_route_ex("resume416.example", "HTTP/1.1 416 Range Not Satisfiable\r\n\r\n",
                                   NULL, 0, 416, 64, 0, CURLE_OK, 0, NULL) == 0);
-    free(wav);
     atomic_store(&sink.frames_written, 0);
     memset(&t, 0, sizeof(t));
     strcpy(t.id, "res416");
@@ -667,6 +831,177 @@ static void test_net_loader_errors_retry_and_wake(void) {
     } while (now_ms() < dl);
     assert(reqs >= 2 && st.status == BGM4_STATUS_STOPPED &&
            atomic_load(&sink.frames_written) >= 1024);
+
+    /* 3d3. Premature EOF (CURLE_OK with Content-Length > body) triggers 206 Range resume */
+    {
+        char trunc_hdr[128];
+        snprintf(trunc_hdr, sizeof(trunc_hdr),
+                 "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\n\r\n", wav_len);
+        snprintf(cr_hdr, sizeof(cr_hdr),
+                 "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4096-%zu/%zu\r\nContent-Length: %zu\r\n\r\n",
+                 wav_len - 1U, wav_len, wav_len - 4096U);
+        mock_curl_reset();
+        assert(mock_curl_add_route_ex("peof.example", trunc_hdr,
+                                      wav, 4096U, 200, 2048, 0, CURLE_OK, 1, NULL) == 0);
+        assert(mock_curl_add_route_ex("peof.example", cr_hdr,
+                                      wav + 4096U, wav_len - 4096U, 206, 4096, 0, CURLE_OK, 0, NULL) == 0);
+        atomic_store(&sink.frames_written, 0);
+        memset(&t, 0, sizeof(t));
+        strcpy(t.id, "peof1");
+        t.source = BGM4_SOURCE_SUBSONIC;
+        t.codec = BGM4_CODEC_WAV;
+        strcpy(t.url, "https://peof.example/track.wav");
+        assert(bgm4_daemon_cmd_play_track(ctx, &t, 0) == 0);
+        dl = now_ms() + 2500;
+        do {
+            mock_curl_get_extra_stats(&reqs, &fresh);
+            if (reqs >= 2 && atomic_load(&sink.frames_written) >= 1024) break;
+            struct timespec ts = { 0, 20000000L };
+            nanosleep(&ts, NULL);
+        } while (now_ms() < dl);
+        assert(reqs >= 2 && atomic_load(&sink.frames_written) >= 1024);
+        mock_curl_get_last_range(last_range, sizeof(last_range));
+        assert(strcmp(last_range, "4096-") == 0);
+    }
+
+    /* 3d4. Tightened sniff_payload rejects generic JSON "error" and XML <error> */
+    {
+        const char *err_bodies[] = { "{\"error\":\"bad token\"}", "<error code=\"1\">no</error>" };
+        const char *err_hosts[] = { "jerr.example", "xerr.example" };
+        for (int i = 0; i < 2; i++) {
+            mock_curl_reset();
+            assert(mock_curl_add_route(err_hosts[i], "HTTP/1.1 200 OK\r\n\r\n",
+                                       (const uint8_t *)err_bodies[i], strlen(err_bodies[i]),
+                                       200, 64, 0, CURLE_OK) == 0);
+            memset(&t, 0, sizeof(t));
+            snprintf(t.id, sizeof(t.id), "snerr_%d", i);
+            t.source = BGM4_SOURCE_ICY;
+            snprintf(t.url, sizeof(t.url), "https://%s/s", err_hosts[i]);
+            assert(bgm4_daemon_cmd_play_track(ctx, &t, 0) == 0);
+            dl = now_ms() + 1000;
+            do {
+                queue_state_get_snapshot(bgm4_daemon_queue(ctx), &st);
+                if (st.status == BGM4_STATUS_ERROR) break;
+                struct timespec ts = { 0, 10000000L };
+                nanosleep(&ts, NULL);
+            } while (now_ms() < dl);
+            assert(st.status == BGM4_STATUS_ERROR);
+        }
+    }
+
+    /* 3d5. WAV PCM seek (seek_ms=500) + wrong codec hint (MP3 -> auto-probe WAV) */
+    {
+        size_t seek_wav_len = 0;
+        uint8_t *seek_wav = make_test_wav(48000, 48000, &seek_wav_len); /* 1.0s WAV */
+        char seek_wav_path[320];
+        snprintf(seek_wav_path, sizeof(seek_wav_path), "%s/seek_test.wav", bgm4_path_cache());
+        assert(bgm4_atomic_write_file(seek_wav_path, seek_wav, seek_wav_len, 0644) == 0);
+        free(seek_wav);
+
+        atomic_store(&sink.frames_written, 0);
+        memset(&t, 0, sizeof(t));
+        strcpy(t.id, "seekwav");
+        t.source = BGM4_SOURCE_LOCAL;
+        t.codec = BGM4_CODEC_WAV;
+        t.duration_ms = 1000U;
+        strncpy(t.local_path, seek_wav_path, sizeof(t.local_path) - 1);
+        assert(queue_state_replace(bgm4_daemon_queue(ctx), &t, 1, 0, NULL) == 0);
+        assert(bgm4_daemon_cmd_play_track(ctx, &t, 500U) == 0);
+        dl = now_ms() + 2000;
+        do {
+            queue_state_get_snapshot(bgm4_daemon_queue(ctx), &st);
+            if (st.status == BGM4_STATUS_STOPPED && atomic_load(&sink.frames_written) > 0) break;
+            struct timespec ts = { 0, 15000000L };
+            nanosleep(&ts, NULL);
+        } while (now_ms() < dl);
+        uint64_t seek_frames = atomic_load(&sink.frames_written);
+        assert(seek_frames > 0 && seek_frames < 32000ULL);
+
+        /* Wrong codec hint BGM4_CODEC_MP3 falls back to auto-probe and decodes WAV */
+        atomic_store(&sink.frames_written, 0);
+        t.codec = BGM4_CODEC_MP3;
+        assert(bgm4_daemon_cmd_play_track(ctx, &t, 0U) == 0);
+        dl = now_ms() + 2000;
+        do {
+            if (atomic_load(&sink.frames_written) >= 4096ULL) break;
+            struct timespec ts = { 0, 15000000L };
+            nanosleep(&ts, NULL);
+        } while (now_ms() < dl);
+        assert(atomic_load(&sink.frames_written) >= 4096ULL);
+        unlink(seek_wav_path);
+    }
+
+    /* Initial Range request getting HTTP 200 OK resets base_pos_ms and auto-probes WAV */
+    {
+        size_t r_wav_len = 0;
+        uint8_t *r_wav = make_test_wav(24000, 48000, &r_wav_len); /* 0.5s >= 2x AE_POS_REPORT_FRAMES */
+        assert(r_wav != NULL);
+        mock_curl_reset();
+        assert(mock_curl_add_route("range200init.example", "HTTP/1.1 200 OK\r\n\r\n",
+                                   r_wav, r_wav_len, 200, 4096, 0, CURLE_OK) == 0);
+        free(r_wav);
+        atomic_store(&sink.frames_written, 0);
+        bgm4_track_t rt;
+        memset(&rt, 0, sizeof(rt));
+        strcpy(rt.id, "r200i");
+        rt.source = BGM4_SOURCE_SUBSONIC;
+        rt.codec = BGM4_CODEC_MP3;
+        rt.duration_ms = 60000U;
+        rt.size_bytes = 600000ULL;
+        strcpy(rt.url, "https://range200init.example/t.mp3");
+        assert(queue_state_replace(bgm4_daemon_queue(ctx), &rt, 1, 0, NULL) == 0);
+        assert(bgm4_daemon_cmd_play_track(ctx, &rt, 30000U) == 0);
+        dl = now_ms() + 2500;
+        do {
+            queue_state_get_snapshot(bgm4_daemon_queue(ctx), &st);
+            if (st.status == BGM4_STATUS_STOPPED || st.status == BGM4_STATUS_ERROR) break;
+            struct timespec ts = { 0, 15000000L };
+            nanosleep(&ts, NULL);
+        } while (now_ms() < dl);
+        assert(st.status != BGM4_STATUS_ERROR);
+        assert(atomic_load(&sink.frames_written) >= 4096ULL);
+        assert(st.position_ms < 5000U);
+        mock_curl_get_last_range(last_range, sizeof(last_range));
+        assert(strcmp(last_range, "300000-") == 0);
+    }
+
+    /* 3d6. Browse body > 512 KiB returns -EFBIG */
+    {
+        bgm4_config_t bcfg;
+        memset(&bcfg, 0, sizeof(bcfg));
+        strcpy(bcfg.subsonic_url, "https://bigbrowse.example");
+        strcpy(bcfg.subsonic_user, "u");
+        strcpy(bcfg.subsonic_pass, "p");
+        assert(queue_state_update_config(bgm4_daemon_queue(ctx), &bcfg, 1) == 0);
+        size_t over_sz = (512U * 1024U) + 128U;
+        uint8_t *over_buf = (uint8_t *)malloc(over_sz);
+        assert(over_buf != NULL);
+        memset(over_buf, 'A', over_sz);
+        mock_curl_reset();
+        assert(mock_curl_add_route("/rest/getRandomSongs", "HTTP/1.1 200 OK\r\n\r\n",
+                                   over_buf, over_sz, 200, 32768, 0, CURLE_OK) == 0);
+        free(over_buf);
+        bgm4_track_t bt[4];
+        uint32_t bcnt = 0;
+        assert(net_loader_subsonic_browse(bgm4_daemon_loader(ctx), "random", "", "",
+                                          bt, 4, &bcnt) == -EFBIG);
+    }
+
+    /* 3d7. Position-only dirty_pos does not flush at 1.1s debounce; force=1 flushes */
+    {
+        bgm4_queue_state_t *qs = bgm4_daemon_queue(ctx);
+        assert(queue_state_flush_if_dirty(qs, 1) == 0);
+        (void)unlink(bgm4_path_state());
+        queue_state_set_position(qs, 12345U, 0U);
+        struct timespec dts = { 1, 100000000L };
+        nanosleep(&dts, NULL);
+        assert(queue_state_flush_if_dirty(qs, 0) == 0);
+        assert(access(bgm4_path_state(), F_OK) != 0);
+        assert(queue_state_flush_if_dirty(qs, 1) == 0);
+        assert(access(bgm4_path_state(), F_OK) == 0);
+    }
+
+    free(wav);
 
     /* 3e. bgm4_serialize_tracks_http_response enforces BGM4_IPC_MAX_BODY_BYTES (-EFBIG) */
     bgm4_track_t *big_tracks = (bgm4_track_t *)calloc(BGM4_QUEUE_MAX_TRACKS, sizeof(*big_tracks));
@@ -706,6 +1041,20 @@ static void test_net_loader_errors_retry_and_wake(void) {
     }
     bgm4_panel_event_t pev;
     assert(music_core_poll_event(mc, &pev, 0) == 1 && pev.type == BGM4_PANEL_EVENT_TERMINATE);
+
+    /* 6. signal_fd self-pipe wakes music_core_poll_event() with TERMINATE */
+    int sig_fds[2] = { -1, -1 };
+    assert(pipe(sig_fds) == 0);
+    assert(fcntl(sig_fds[0], F_SETFL, O_NONBLOCK) == 0);
+    assert(fcntl(sig_fds[1], F_SETFL, O_NONBLOCK) == 0);
+    music_core_set_signal_fd(mc, sig_fds[0]);
+    char sb = 1;
+    ssize_t sw = write(sig_fds[1], &sb, 1);
+    assert(sw == 1);
+    assert(music_core_poll_event(mc, &pev, 200) == 1 && pev.type == BGM4_PANEL_EVENT_TERMINATE);
+    music_core_set_signal_fd(mc, -1);
+    close(sig_fds[0]);
+    close(sig_fds[1]);
 
     assert(bgm4_daemon_stop(ctx, 2200) == 0);
     bgm4_daemon_destroy(ctx);

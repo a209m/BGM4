@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -52,7 +53,7 @@ typedef struct mock_easy {
     char content_type[128];
     int64_t content_length;
     struct curl_blob cainfo_blob;
-    int paused;
+    _Atomic int paused;
     int done;
     int in_multi;
     CURLcode result;
@@ -525,7 +526,7 @@ static int step_easy(mock_easy_t *e, CURLcode *out_res) {
         *out_res = e->result;
         return 1;
     }
-    if (e->paused) {
+    if (atomic_load(&e->paused)) {
         return 0;
     }
     if (e->stall_forever) {
@@ -555,7 +556,7 @@ static int step_easy(mock_easy_t *e, CURLcode *out_res) {
         if (e->write_cb) {
             size_t r = e->write_cb((char *)(e->resp_body + e->resp_pos), 1, n, e->write_data);
             if (r == CURL_WRITEFUNC_PAUSE) {
-                e->paused = 1;
+                atomic_store(&e->paused, 1);
                 pthread_mutex_lock(&g_mock_mu);
                 g_pause_events++;
                 pthread_mutex_unlock(&g_mock_mu);
@@ -586,17 +587,24 @@ CURLcode curl_easy_perform(CURL *curl) {
     long elapsed_ms = 0;
     long limit_ms = (e->timeout_ms > 0) ? e->timeout_ms : 5000L;
     while (!step_easy(e, &rc)) {
-        if (e->paused) {
+        if (atomic_load(&e->paused)) {
             return CURLE_OPERATION_TIMEDOUT;
         }
         if (e->stall_forever) {
             if (elapsed_ms >= limit_ms) {
+                if (e->errbuf && e->errbuf[0] == '\0') {
+                    snprintf(e->errbuf, CURL_ERROR_SIZE, "mock curl err %d for %s",
+                             (int)CURLE_OPERATION_TIMEDOUT, e->url);
+                }
                 return CURLE_OPERATION_TIMEDOUT;
             }
             struct timespec ts = { 0, 10000000L }; /* 10 ms poll interval for xfer_cb abort */
             nanosleep(&ts, NULL);
             elapsed_ms += 10L;
         }
+    }
+    if (rc != CURLE_OK && e->errbuf && e->errbuf[0] == '\0') {
+        snprintf(e->errbuf, CURL_ERROR_SIZE, "mock curl err %d for %s", (int)rc, e->url);
     }
     return rc;
 }
@@ -629,13 +637,12 @@ CURLcode curl_easy_getinfo(CURL *curl, int info, ...) {
 CURLcode curl_easy_pause(CURL *handle, int bitmask) {
     mock_easy_t *e = (mock_easy_t *)handle;
     if (!e) return CURLE_WRITE_ERROR;
-    if (bitmask == CURLPAUSE_CONT && e->paused) {
-        e->paused = 0;
+    if (bitmask == CURLPAUSE_CONT && atomic_exchange(&e->paused, 0)) {
         pthread_mutex_lock(&g_mock_mu);
         g_resume_events++;
         pthread_mutex_unlock(&g_mock_mu);
     } else if (bitmask & CURLPAUSE_RECV) {
-        e->paused = 1;
+        atomic_store(&e->paused, 1);
     }
     return CURLE_OK;
 }
@@ -706,6 +713,15 @@ CURLMcode curl_multi_remove_handle(CURLM *multi_handle, CURL *curl_handle) {
         }
         pp = &(*pp)->next;
     }
+    int dst = m->done_tail;
+    for (int i = m->done_tail; i != m->done_head; i = (i + 1) % 16) {
+        if (m->done_queue[i] != e) {
+            m->done_queue[dst] = m->done_queue[i];
+            m->done_codes[dst] = m->done_codes[i];
+            dst = (dst + 1) % 16;
+        }
+    }
+    m->done_head = dst;
     pthread_mutex_unlock(&m->mu);
     return CURLM_OK;
 }
@@ -746,7 +762,7 @@ CURLMcode curl_multi_poll(CURLM *multi_handle, void *extra_fds, unsigned int ext
     int wait_ms = timeout_ms;
     pthread_mutex_lock(&m->mu);
     for (mock_easy_t *e = m->handles; e; e = e->next) {
-        if (!e->done && !e->paused && !e->stall_forever) {
+        if (!e->done && !atomic_load(&e->paused) && !e->stall_forever) {
             wait_ms = 1;
             break;
         }
