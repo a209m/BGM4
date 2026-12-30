@@ -113,7 +113,7 @@ int main(void) {
     bgm4_flex_heap_destroy();
     assert(bgm4_flex_heap_is_ready() == 0);
 
-    /* Tracked libc allocator accounting (used by cJSON hooks) */
+    /* Tracked libc allocator accounting (used by cJSON hooks) + budget ceiling */
     void *ext = bgm4_tracked_alloc(2048);
     assert(ext != NULL);
     bgm4_heap_stats(&st);
@@ -121,6 +121,11 @@ int main(void) {
     bgm4_tracked_free(ext);
     bgm4_heap_stats(&st);
     assert(st.used_bytes == 0);
+    assert(bgm4_tracked_alloc(BGM4_TRACKED_EXT_BUDGET + 1U) == NULL);
+    assert(bgm4_tracked_alloc(BGM4_TRACKED_EXT_BUDGET) == NULL);
+    bgm4_heap_stats(&st);
+    assert(st.used_bytes == 0);
+    assert(bgm4_thread_spawn(NULL, 0, "bad", log_worker, NULL) < 0);
 
     /* Recursive stdio lock concurrency */
     assert(bgm4_stdio_lock_init() == 0);

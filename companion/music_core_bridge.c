@@ -90,6 +90,23 @@ _Static_assert(sizeof(bgm4_mc_core_buttons_t) == 0x50U,
 #define CORE_EVENT_TERMINATE 9
 #endif
 
+/* [⚠️ UNVERIFIED] Confirm MusicCore button flag bit positions on target PS4 FW. */
+#ifndef CORE_BTN_PLAY
+#define CORE_BTN_PLAY        (1U << 0)
+#endif
+#ifndef CORE_BTN_PAUSE
+#define CORE_BTN_PAUSE       (1U << 1)
+#endif
+#ifndef CORE_BTN_TOGGLE
+#define CORE_BTN_TOGGLE      (1U << 2)
+#endif
+#ifndef CORE_BTN_NEXT
+#define CORE_BTN_NEXT        (1U << 3)
+#endif
+#ifndef CORE_BTN_PREV
+#define CORE_BTN_PREV        (1U << 4)
+#endif
+
 typedef void (*orbis_mc_event_cb_t)(int32_t event_id, int32_t value, void *user_arg);
 
 typedef int (*orbis_mc_initialize_fn)(orbis_mc_event_cb_t cb, void *user_arg);
@@ -102,11 +119,12 @@ typedef int (*orbis_mc_bgm_output_fn)(const int16_t *pcm, uint32_t frames);
 typedef int (*orbis_mc_set_track_info_fn)(const bgm4_mc_track_info_t *info);
 typedef int (*orbis_mc_set_play_status_info2_fn)(const bgm4_mc_play_status_info2_t *status);
 typedef int (*orbis_mc_get_bgm_authority_status_fn)(int32_t *out_banned);
-typedef int (*orbis_mc_nid_4VoG2aG23vk_fn)(const bgm4_mc_core_buttons_t *buttons);
+typedef int (*orbis_mc_nid_4VoG2aG23vk_fn)(bgm4_mc_core_buttons_t *buttons);
 
 struct bgm4_music_core {
-    pthread_mutex_t mu;       /* Protects event ring and wake_pending only. */
-    pthread_mutex_t audio_mu; /* Protects SDK lifecycle, audio_out_handle, bgm_using_music_core. */
+    pthread_mutex_t mu;       /* Leaf lock: event ring and wake_pending only. */
+    pthread_mutex_t audio_mu; /* Protects audio_out_handle, bgm_using_music_core, mc_bgm_started, pad_buf, BGM I/O. */
+    pthread_mutex_t sdk_mu;   /* Protects mc_initialized, last_button_flags, MusicCore SDK lifecycle/metadata/authority/buttons. Lock order: audio_mu -> sdk_mu; never hold with mu. */
     pthread_cond_t cv;
     bgm4_panel_event_t events[BGM4_PANEL_EVENT_CAP];
     uint32_t head;
@@ -115,6 +133,8 @@ struct bgm4_music_core {
     int wake_pending;
     _Atomic int ready;
     _Atomic int bgm_banned;
+    int16_t pad_buf[BGM4_AUDIO_GRAIN_FRAMES * BGM4_AUDIO_CHANNELS];
+    uint32_t last_button_flags;
 #ifdef __ORBIS__
     int sysmodule_loaded;
     int sprx_loaded_by_us;
@@ -199,9 +219,11 @@ static int dlsym_opt(int mod, const char *name, void **out_sym) {
     return 0;
 }
 
+/* Caller must hold mc->sdk_mu. */
 static void music_core_refresh_authority_locked(bgm4_music_core_t *mc) {
 #ifdef BGM4_ENABLE_VERIFIED_MUSIC_CORE_ABI
-    if (!mc || !atomic_load(&mc->ready) || !mc->fn_get_bgm_authority_status) {
+    if (!mc || !atomic_load(&mc->ready) || !mc->mc_initialized ||
+        !mc->fn_get_bgm_authority_status) {
         return;
     }
     int32_t banned = 0;
@@ -218,8 +240,10 @@ static int bgm_open_locked(bgm4_music_core_t *mc) {
         return -EINVAL;
     }
 #ifdef BGM4_ENABLE_VERIFIED_MUSIC_CORE_ABI
-    if (atomic_load(&mc->ready) && mc->mc_initialized &&
-        mc->fn_bgm_open && mc->fn_bgm_start && mc->fn_bgm_output) {
+    pthread_mutex_lock(&mc->sdk_mu);
+    int can_use_mc = (atomic_load(&mc->ready) && mc->mc_initialized);
+    pthread_mutex_unlock(&mc->sdk_mu);
+    if (can_use_mc && mc->fn_bgm_open && mc->fn_bgm_start && mc->fn_bgm_output) {
         if (mc->bgm_using_music_core && mc->mc_bgm_started) {
             return 0;
         }
@@ -229,7 +253,9 @@ static int bgm_open_locked(bgm4_music_core_t *mc) {
             if (src == 0) {
                 mc->mc_bgm_started = 1;
                 mc->bgm_using_music_core = 1;
+                pthread_mutex_lock(&mc->sdk_mu);
                 music_core_refresh_authority_locked(mc);
+                pthread_mutex_unlock(&mc->sdk_mu);
                 return 0;
             }
             if (mc->fn_bgm_close) {
@@ -266,6 +292,38 @@ static int bgm_open_locked(bgm4_music_core_t *mc) {
 }
 #endif
 
+static void music_core_poll_buttons_stub(bgm4_music_core_t *mc) {
+#if defined(__ORBIS__) && defined(BGM4_ENABLE_VERIFIED_MUSIC_CORE_ABI)
+    if (!mc) {
+        return;
+    }
+    uint32_t pressed = 0;
+    pthread_mutex_lock(&mc->sdk_mu);
+    if (atomic_load(&mc->ready) && mc->mc_initialized) {
+        music_core_refresh_authority_locked(mc);
+        if (mc->fn_nid_4VoG2aG23vk) {
+            bgm4_mc_core_buttons_t btns;
+            memset(&btns, 0, sizeof(btns));
+            btns.size = (uint32_t)sizeof(btns);
+            int rc = mc->fn_nid_4VoG2aG23vk(&btns);
+            if (rc == 0) {
+                pressed = btns.flags & ~mc->last_button_flags;
+                mc->last_button_flags = btns.flags;
+            }
+        }
+    }
+    pthread_mutex_unlock(&mc->sdk_mu);
+
+    if (pressed & CORE_BTN_PLAY)   music_core_forward_button_event(CORE_EVENT_PLAY, 0, mc);
+    if (pressed & CORE_BTN_PAUSE)  music_core_forward_button_event(CORE_EVENT_PAUSE, 0, mc);
+    if (pressed & CORE_BTN_TOGGLE) music_core_forward_button_event(CORE_EVENT_TOGGLE, 0, mc);
+    if (pressed & CORE_BTN_NEXT)   music_core_forward_button_event(CORE_EVENT_NEXT, 0, mc);
+    if (pressed & CORE_BTN_PREV)   music_core_forward_button_event(CORE_EVENT_PREV, 0, mc);
+#else
+    (void)mc;
+#endif
+}
+
 bgm4_music_core_t *music_core_create(void) {
     bgm4_music_core_t *mc = (bgm4_music_core_t *)calloc(1, sizeof(*mc));
     if (!mc) {
@@ -282,6 +340,12 @@ bgm4_music_core_t *music_core_create(void) {
         free(mc);
         return NULL;
     }
+    if (pthread_mutex_init(&mc->sdk_mu, NULL) != 0) {
+        pthread_mutex_destroy(&mc->audio_mu);
+        pthread_mutex_destroy(&mc->mu);
+        free(mc);
+        return NULL;
+    }
     pthread_condattr_t cattr;
     int cv_rc = -1;
     if (pthread_condattr_init(&cattr) == 0) {
@@ -292,6 +356,7 @@ bgm4_music_core_t *music_core_create(void) {
         pthread_condattr_destroy(&cattr);
     }
     if (cv_rc != 0 && pthread_cond_init(&mc->cv, NULL) != 0) {
+        pthread_mutex_destroy(&mc->sdk_mu);
         pthread_mutex_destroy(&mc->audio_mu);
         pthread_mutex_destroy(&mc->mu);
         free(mc);
@@ -357,7 +422,7 @@ bgm4_music_core_t *music_core_create(void) {
                      "libSceCustomMusicCore missing required exports; staying in sceAudioOut fallback");
         } else {
 #ifdef BGM4_ENABLE_VERIFIED_MUSIC_CORE_ABI
-            pthread_mutex_lock(&mc->audio_mu);
+            pthread_mutex_lock(&mc->sdk_mu);
             int irc = mc->fn_initialize(music_core_forward_button_event, mc);
             if (irc == 0) {
                 mc->mc_initialized = 1;
@@ -368,7 +433,7 @@ bgm4_music_core_t *music_core_create(void) {
                          "sceCustomMusicCoreInitialize failed: 0x%x; using sceAudioOut fallback",
                          (unsigned)irc);
             }
-            pthread_mutex_unlock(&mc->audio_mu);
+            pthread_mutex_unlock(&mc->sdk_mu);
 #else
             bgm4_log(BGM4_LOG_WARN,
                      "libSceCustomMusicCore symbols resolved, but BGM4_ENABLE_VERIFIED_MUSIC_CORE_ABI is disabled; using sceAudioOut fallback");
@@ -383,10 +448,10 @@ void music_core_destroy(bgm4_music_core_t *mc) {
     if (!mc) {
         return;
     }
+    atomic_store(&mc->ready, 0);
     music_core_bgm_close(mc);
 #ifdef __ORBIS__
-    pthread_mutex_lock(&mc->audio_mu);
-    atomic_store(&mc->ready, 0);
+    pthread_mutex_lock(&mc->sdk_mu);
 #ifdef BGM4_ENABLE_VERIFIED_MUSIC_CORE_ABI
     if (mc->mc_initialized && mc->fn_terminate) {
         (void)mc->fn_terminate();
@@ -399,7 +464,7 @@ void music_core_destroy(bgm4_music_core_t *mc) {
     mc->sprx_loaded_by_us = 0;
     mc->sysmodule_loaded = 0;
     mc->module_handle = -1;
-    pthread_mutex_unlock(&mc->audio_mu);
+    pthread_mutex_unlock(&mc->sdk_mu);
 
     if (sprx_loaded && mod_handle >= 0) {
         (void)sceKernelStopUnloadModule(mod_handle, 0, NULL, 0, NULL, NULL);
@@ -408,6 +473,7 @@ void music_core_destroy(bgm4_music_core_t *mc) {
     }
 #endif
     pthread_cond_destroy(&mc->cv);
+    pthread_mutex_destroy(&mc->sdk_mu);
     pthread_mutex_destroy(&mc->audio_mu);
     pthread_mutex_destroy(&mc->mu);
     free(mc);
@@ -425,10 +491,10 @@ void music_core_notify_metadata(bgm4_music_core_t *mc, const bgm4_playback_state
     if (!mc || !st) {
         return;
     }
-    pthread_mutex_lock(&mc->audio_mu);
+    pthread_mutex_lock(&mc->sdk_mu);
 #ifdef __ORBIS__
-    if (!atomic_load(&mc->ready)) {
-        pthread_mutex_unlock(&mc->audio_mu);
+    if (!atomic_load(&mc->ready) || !mc->mc_initialized) {
+        pthread_mutex_unlock(&mc->sdk_mu);
         return;
     }
     music_core_refresh_authority_locked(mc);
@@ -465,7 +531,7 @@ void music_core_notify_metadata(bgm4_music_core_t *mc, const bgm4_playback_state
 #else
     (void)st;
 #endif
-    pthread_mutex_unlock(&mc->audio_mu);
+    pthread_mutex_unlock(&mc->sdk_mu);
 }
 
 void music_core_inject_event(bgm4_music_core_t *mc, bgm4_panel_event_type_t type, int value) {
@@ -502,6 +568,9 @@ int music_core_poll_event(bgm4_music_core_t *mc, bgm4_panel_event_t *out, int ti
     }
     out->type = BGM4_PANEL_EVENT_NONE;
     out->value = 0;
+
+    /* Poll MusicCore buttons/authority under sdk_mu before taking leaf lock mu. */
+    music_core_poll_buttons_stub(mc);
 
     pthread_mutex_lock(&mc->mu);
     if (mc->count == 0 && !mc->wake_pending && timeout_ms != 0) {
@@ -564,33 +633,71 @@ int music_core_bgm_write(bgm4_music_core_t *mc, const int16_t *pcm, uint32_t fra
         return -EINVAL;
     }
     pthread_mutex_lock(&mc->audio_mu);
+    int rc = 0;
 #ifdef __ORBIS__
+    int use_mc = 0;
 #ifdef BGM4_ENABLE_VERIFIED_MUSIC_CORE_ABI
-    if (mc->bgm_using_music_core && mc->mc_bgm_started && mc->fn_bgm_output) {
-        int rc = mc->fn_bgm_output(pcm, frames);
-        pthread_mutex_unlock(&mc->audio_mu);
-        return rc;
-    }
+    use_mc = (mc->bgm_using_music_core && mc->mc_bgm_started && mc->fn_bgm_output);
 #endif
-    if (mc->audio_out_handle < 0 && !mc->bgm_using_music_core) {
-        int rc = bgm_open_locked(mc);
+    if (!use_mc && mc->audio_out_handle < 0 && !mc->bgm_using_music_core) {
+        rc = bgm_open_locked(mc);
         if (rc != 0) {
             pthread_mutex_unlock(&mc->audio_mu);
             return rc;
         }
-    }
 #ifdef BGM4_ENABLE_VERIFIED_MUSIC_CORE_ABI
-    if (mc->bgm_using_music_core && mc->mc_bgm_started && mc->fn_bgm_output) {
-        int rc = mc->fn_bgm_output(pcm, frames);
+        use_mc = (mc->bgm_using_music_core && mc->mc_bgm_started && mc->fn_bgm_output);
+#endif
+    }
+    if (!use_mc && mc->audio_out_handle < 0) {
         pthread_mutex_unlock(&mc->audio_mu);
-        return rc;
+        return -ENODEV;
+    }
+
+#ifdef BGM4_ENABLE_VERIFIED_MUSIC_CORE_ABI
+    int banned = music_core_is_bgm_banned(mc);
+    if (banned) {
+        memset(mc->pad_buf, 0, sizeof(mc->pad_buf));
     }
 #endif
-    int rc = sceAudioOutOutput(mc->audio_out_handle, pcm);
+
+    uint32_t offset = 0;
+    while (offset < frames) {
+        uint32_t chunk = frames - offset;
+        if (chunk > BGM4_AUDIO_GRAIN_FRAMES) {
+            chunk = BGM4_AUDIO_GRAIN_FRAMES;
+        }
+        const int16_t *out_ptr = pcm + (size_t)offset * BGM4_AUDIO_CHANNELS;
+#ifdef BGM4_ENABLE_VERIFIED_MUSIC_CORE_ABI
+        if (banned) {
+            out_ptr = mc->pad_buf;
+        } else
+#endif
+        if (chunk < BGM4_AUDIO_GRAIN_FRAMES) {
+            size_t copy_bytes = (size_t)chunk * BGM4_AUDIO_CHANNELS * sizeof(int16_t);
+            size_t rem_bytes = (size_t)(BGM4_AUDIO_GRAIN_FRAMES - chunk) *
+                               BGM4_AUDIO_CHANNELS * sizeof(int16_t);
+            memcpy(mc->pad_buf, out_ptr, copy_bytes);
+            memset((uint8_t *)mc->pad_buf + copy_bytes, 0, rem_bytes);
+            out_ptr = mc->pad_buf;
+        }
+
+#ifdef BGM4_ENABLE_VERIFIED_MUSIC_CORE_ABI
+        if (use_mc) {
+            rc = mc->fn_bgm_output(out_ptr, BGM4_AUDIO_GRAIN_FRAMES);
+        } else
+#endif
+        {
+            rc = sceAudioOutOutput(mc->audio_out_handle, out_ptr);
+        }
+        if (rc != 0) {
+            break;
+        }
+        offset += chunk;
+    }
 #else
     (void)pcm;
     (void)frames;
-    int rc = 0;
 #endif
     pthread_mutex_unlock(&mc->audio_mu);
     return rc;

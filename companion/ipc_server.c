@@ -28,9 +28,10 @@
 #define O_NOFOLLOW 0
 #endif
 
-#define IPC_FLUSH_INTERVAL_MS   500U
-#define IPC_POLL_TIMEOUT_MS     250
-#define BGM4_BROWSE_MAX_TRACKS  256U
+#define IPC_FLUSH_INTERVAL_MS        500U
+#define IPC_POLL_TIMEOUT_MS          250
+#define IPC_TOTAL_REQUEST_TIMEOUT_MS 15000ULL
+#define BGM4_BROWSE_MAX_TRACKS       256U
 
 typedef enum {
     SLOT_RECV_HDR = 0,
@@ -43,6 +44,7 @@ typedef struct {
     int fd;
     ipc_slot_state_t state;
     uint64_t last_active_ms;
+    uint64_t req_start_ms;
     uint64_t browse_gen;
     char hdr_buf[BGM4_IPC_MAX_HEADER_BYTES + 1U];
     size_t hdr_len;
@@ -73,6 +75,7 @@ struct bgm4_ipc_server {
     pthread_cond_t join_cv;
     int thread_done;
     size_t total_body_bytes;
+    uint64_t peak_ram_bytes;
     /* Single-slot async browse worker keeps T4 non-blocking. */
     pthread_t browse_thread;
     int browse_thread_started;
@@ -103,19 +106,31 @@ static void *ipc_calloc(size_t count, size_t size, int *out_used_flex) {
         }
         return p;
     }
-    void *p = calloc(count, size);
+    if (count != 0U && size > SIZE_MAX / count) {
+        if (out_used_flex) {
+            *out_used_flex = 0;
+        }
+        return NULL;
+    }
+    size_t total = count * size;
+    void *p = bgm4_tracked_alloc(total);
+    if (p) {
+        memset(p, 0, total);
+    }
     if (out_used_flex) {
-        *out_used_flex = 0;
+        *out_used_flex = (p != NULL) ? 2 : 0;
     }
     return p;
 }
 
-static void ipc_free(void *ptr, int used_flex) {
+static void ipc_free(void *ptr, int alloc_mode) {
     if (!ptr) {
         return;
     }
-    if (used_flex) {
+    if (alloc_mode == 1) {
         bgm4_heap_free(ptr);
+    } else if (alloc_mode == 2) {
+        bgm4_tracked_free(ptr);
     } else {
         free(ptr);
     }
@@ -376,6 +391,7 @@ static void slot_reset_srv(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
     s->target[0] = '\0';
     s->state = SLOT_RECV_HDR;
     s->last_active_ms = 0;
+    s->req_start_ms = 0;
 }
 
 
@@ -383,7 +399,7 @@ static int slot_set_response(ipc_client_slot_t *s, int code, const char *json_bo
     const char *body = json_body ? json_body : "{}";
     size_t blen = strlen(body);
     size_t cap = blen + 256U;
-    char *buf = (char *)malloc(cap);
+    char *buf = (char *)bgm4_tracked_alloc(cap);
     if (!buf) {
         return -ENOMEM;
     }
@@ -395,13 +411,13 @@ static int slot_set_response(ipc_client_slot_t *s, int code, const char *json_bo
                         "Connection: close\r\n\r\n",
                         code, http_reason(code), blen);
     if (hlen < 0 || (size_t)hlen + blen >= cap) {
-        free(buf);
+        bgm4_tracked_free(buf);
         return -ENOMEM;
     }
     memcpy(buf + hlen, body, blen);
     ipc_free(s->resp_buf, s->resp_used_flex);
     s->resp_buf = buf;
-    s->resp_used_flex = 0;
+    s->resp_used_flex = 2;
     s->resp_len = (size_t)hlen + blen;
     s->resp_sent = 0;
     s->state = SLOT_SEND;
@@ -498,6 +514,9 @@ static int send_tracks_response(ipc_client_slot_t *s, const bgm4_track_t *tracks
     int rc = bgm4_serialize_tracks_http_response(tracks, count, server_boot_id, include_rev,
                                                  queue_rev, &resp, &resp_len, &used_flex);
     if (rc != 0 || !resp) {
+        if (rc == -EFBIG) {
+            return slot_send_error(s, BGM4_HTTP_PAYLOAD_TOO_LARGE, "response too large");
+        }
         return slot_send_error(s, BGM4_HTTP_INTERNAL_ERROR, "oom");
     }
     slot_attach_response(s, resp, resp_len, used_flex);
@@ -679,10 +698,32 @@ static void handle_get_health(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
     bgm4_heap_stats_t hs;
     memset(&hs, 0, sizeof(hs));
     bgm4_heap_stats(&hs);
+    uint64_t ipc_raw_bytes = (uint64_t)sizeof(*srv);
+    for (int i = 0; i < BGM4_IPC_MAX_CLIENTS; i++) {
+        if (srv->slots[i].fd >= 0 && srv->slots[i].resp_used_flex == 0 &&
+            srv->slots[i].resp_len > 0) {
+            uint64_t add = (uint64_t)srv->slots[i].resp_len;
+            ipc_raw_bytes = (add > UINT64_MAX - ipc_raw_bytes)
+                            ? UINT64_MAX : (ipc_raw_bytes + add);
+        }
+    }
     uint64_t ram_used = (hs.used_bytes > st->ram_used_bytes) ? hs.used_bytes : st->ram_used_bytes;
     uint64_t ram_peak = (hs.peak_bytes > st->ram_peak_bytes) ? hs.peak_bytes : st->ram_peak_bytes;
     uint64_t ram_committed = (hs.committed_bytes > st->ram_committed_bytes)
                              ? hs.committed_bytes : st->ram_committed_bytes;
+    ram_used = (ipc_raw_bytes > UINT64_MAX - ram_used)
+               ? UINT64_MAX : (ram_used + ipc_raw_bytes);
+    ram_committed = (ipc_raw_bytes > UINT64_MAX - ram_committed)
+                    ? UINT64_MAX : (ram_committed + ipc_raw_bytes);
+    if (ram_used > srv->peak_ram_bytes) {
+        srv->peak_ram_bytes = ram_used;
+    }
+    if (srv->peak_ram_bytes > ram_peak) {
+        ram_peak = srv->peak_ram_bytes;
+    }
+    if (ram_used > ram_peak) {
+        ram_peak = ram_used;
+    }
 #if !defined(__ORBIS__) && defined(__linux__)
     uint64_t rss = proc_rss_bytes();
     if (rss > ram_committed) {
@@ -770,6 +811,10 @@ static void handle_get_queue(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
     int used_flex = 0;
     int rc = queue_state_export_queue_http(qs, &resp, &resp_len, &used_flex);
     if (rc != 0 || !resp) {
+        if (rc == -EFBIG) {
+            slot_send_error(s, BGM4_HTTP_PAYLOAD_TOO_LARGE, "response too large");
+            return;
+        }
         slot_send_error(s, BGM4_HTTP_INTERNAL_ERROR,
                         (rc == -ENOMEM) ? "oom" : "failed to read queue");
         return;
@@ -1770,6 +1815,10 @@ static void accept_pending(bgm4_ipc_server_t *srv, uint64_t now_ms) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) return;
             return;
         }
+#ifdef SO_NOSIGPIPE
+        int nosig = 1;
+        (void)setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+#endif
         if (set_nonblock_cloexec(cfd) != 0) {
             close(cfd);
             continue;
@@ -1780,6 +1829,7 @@ static void accept_pending(bgm4_ipc_server_t *srv, uint64_t now_ms) {
                 srv->slots[i].fd = cfd;
                 srv->slots[i].state = SLOT_RECV_HDR;
                 srv->slots[i].last_active_ms = now_ms;
+                srv->slots[i].req_start_ms = now_ms;
                 srv->slots[i].hdr_len = 0;
                 srv->slots[i].content_length = 0;
                 srv->slots[i].body_len = 0;
@@ -1995,13 +2045,20 @@ static void *ipc_server_thread(void *arg) {
         drain_completed_browse(srv, now_ms);
 
         for (int i = 0; i < BGM4_IPC_MAX_CLIENTS; i++) {
-            uint64_t limit_ms = (srv->slots[i].state == SLOT_WAIT_BROWSE)
+            ipc_client_slot_t *s = &srv->slots[i];
+            if (s->fd < 0) {
+                continue;
+            }
+            uint64_t limit_ms = (s->state == SLOT_WAIT_BROWSE)
                                 ? (uint64_t)BGM4_IPC_READ_TIMEOUT_MS + 1500U
                                 : (uint64_t)BGM4_IPC_READ_TIMEOUT_MS;
-            if (srv->slots[i].fd >= 0 &&
-                now_ms >= srv->slots[i].last_active_ms &&
-                now_ms - srv->slots[i].last_active_ms >= limit_ms) {
-                slot_reset_srv(srv, &srv->slots[i]);
+            int idle_expired = (now_ms >= s->last_active_ms &&
+                                now_ms - s->last_active_ms >= limit_ms);
+            int total_expired = (s->req_start_ms != 0ULL &&
+                                 now_ms >= s->req_start_ms &&
+                                 now_ms - s->req_start_ms >= IPC_TOTAL_REQUEST_TIMEOUT_MS);
+            if (idle_expired || total_expired) {
+                slot_reset_srv(srv, s);
             }
         }
 

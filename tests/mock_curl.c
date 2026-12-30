@@ -46,9 +46,11 @@ typedef struct mock_easy {
     long protocols_mask;
     long redir_protocols_mask;
     char *cainfo;
+    char *range_hdr;
     char *protocols;
     char *redir_protocols;
     char content_type[128];
+    int64_t content_length;
     struct curl_blob cainfo_blob;
     int paused;
     int done;
@@ -107,6 +109,7 @@ static int g_icy_alias_seen = 0;
 static int g_nosignal_seen = 0;
 static int g_total_requests = 0;
 static int g_fresh_connect_seen = 0;
+static char g_last_range[64];
 
 void mock_curl_reset(void) {
     pthread_mutex_lock(&g_mock_mu);
@@ -124,6 +127,7 @@ void mock_curl_reset(void) {
     g_nosignal_seen = 0;
     g_total_requests = 0;
     g_fresh_connect_seen = 0;
+    g_last_range[0] = '\0';
     pthread_mutex_unlock(&g_mock_mu);
 }
 
@@ -181,6 +185,14 @@ void mock_curl_get_extra_stats(int *total_requests, int *fresh_connect_seen) {
     pthread_mutex_unlock(&g_mock_mu);
 }
 
+void mock_curl_get_last_range(char *out, size_t out_sz) {
+    if (!out || out_sz == 0) return;
+    pthread_mutex_lock(&g_mock_mu);
+    strncpy(out, g_last_range, out_sz - 1U);
+    out[out_sz - 1U] = '\0';
+    pthread_mutex_unlock(&g_mock_mu);
+}
+
 void mock_curl_get_stats(int *pause_events, int *resume_events, int *cainfo_seen,
                          int *redir_restricted, int *icy_alias, int *nosignal) {
     pthread_mutex_lock(&g_mock_mu);
@@ -229,6 +241,49 @@ static void parse_mock_content_type(mock_easy_t *e) {
     }
 }
 
+static void parse_mock_content_length(mock_easy_t *e) {
+    e->content_length = -1;
+    if (!e->resp_headers || e->resp_headers_len == 0) {
+        return;
+    }
+    const char *p = (const char *)e->resp_headers;
+    const char *end = p + e->resp_headers_len;
+    while (p < end) {
+        const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
+        const char *line_end = nl ? nl : end;
+        size_t len = (size_t)(line_end - p);
+        if (len > 14U && strncasecmp(p, "content-length", 14) == 0) {
+            size_t pos = 14U;
+            while (pos < len && (p[pos] == ' ' || p[pos] == '\t')) pos++;
+            if (pos < len && p[pos] == ':') {
+                pos++;
+                while (pos < len && (p[pos] == ' ' || p[pos] == '\t')) pos++;
+                size_t digits = 0;
+                int64_t val = 0;
+                while (pos < len && isdigit((unsigned char)p[pos])) {
+                    int digit = p[pos] - '0';
+                    if (val > (INT64_MAX - digit) / 10) {
+                        return;
+                    }
+                    val = val * 10 + digit;
+                    digits++;
+                    pos++;
+                }
+                while (pos < len && (p[pos] == ' ' || p[pos] == '\t' ||
+                                     p[pos] == '\r' || p[pos] == '\n')) {
+                    pos++;
+                }
+                if (digits > 0 && pos == len) {
+                    e->content_length = val;
+                }
+                return;
+            }
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+}
+
 static void bind_route_locked(mock_easy_t *e) {
     e->resp_headers = NULL;
     e->resp_headers_len = 0;
@@ -241,6 +296,7 @@ static void bind_route_locked(mock_easy_t *e) {
     e->stall_forever = 0;
     e->result = CURLE_OK;
     e->content_type[0] = '\0';
+    e->content_length = -1;
     e->effective_url_override[0] = '\0';
     g_total_requests++;
 
@@ -262,6 +318,7 @@ static void bind_route_locked(mock_easy_t *e) {
             strncpy(e->effective_url_override, g_routes[i].effective_url_override,
                     sizeof(e->effective_url_override) - 1);
             parse_mock_content_type(e);
+            parse_mock_content_length(e);
             return;
         }
     }
@@ -291,6 +348,7 @@ void curl_easy_cleanup(CURL *curl) {
     if (!e) return;
     free(e->url);
     free(e->cainfo);
+    free(e->range_hdr);
     free(e->protocols);
     free(e->redir_protocols);
     free(e);
@@ -379,6 +437,20 @@ CURLcode curl_easy_setopt(CURL *curl, CURLoption option, ...) {
             e->cainfo = s ? strdup(s) : NULL;
             break;
         }
+        case CURLOPT_RANGE: {
+            const char *s = va_arg(ap, const char *);
+            free(e->range_hdr);
+            e->range_hdr = s ? strdup(s) : NULL;
+            pthread_mutex_lock(&g_mock_mu);
+            if (s) {
+                strncpy(g_last_range, s, sizeof(g_last_range) - 1U);
+                g_last_range[sizeof(g_last_range) - 1U] = '\0';
+            } else {
+                g_last_range[0] = '\0';
+            }
+            pthread_mutex_unlock(&g_mock_mu);
+            break;
+        }
         case CURLOPT_CAINFO_BLOB: {
             const struct curl_blob *b = va_arg(ap, const struct curl_blob *);
             if (b && b->data && b->len > 1000) {
@@ -457,7 +529,7 @@ static int step_easy(mock_easy_t *e, CURLcode *out_res) {
                 p += l;
             }
         }
-        if (e->result != CURLE_OK) {
+        if (e->result != CURLE_OK && e->resp_body_len == 0) {
             e->done = 1;
             *out_res = e->result;
             return 1;
@@ -532,6 +604,9 @@ CURLcode curl_easy_getinfo(CURL *curl, int info, ...) {
     } else if (info == CURLINFO_CONTENT_TYPE) {
         const char **out = va_arg(ap, const char **);
         if (out) *out = (e && e->content_type[0] != '\0') ? e->content_type : NULL;
+    } else if (info == CURLINFO_CONTENT_LENGTH_DOWNLOAD_T) {
+        curl_off_t *out = va_arg(ap, curl_off_t *);
+        if (out) *out = e ? (curl_off_t)e->content_length : (curl_off_t)-1;
     }
     va_end(ap);
     return CURLE_OK;

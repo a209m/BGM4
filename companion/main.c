@@ -130,6 +130,7 @@ bgm4_daemon_ctx_t *bgm4_daemon_create(const bgm4_daemon_opts_t *opts) {
     }
     bgm4_daemon_ctx_t *ctx = (bgm4_daemon_ctx_t *)calloc(1, sizeof(*ctx));
     if (!ctx) {
+        bgm4_flex_heap_destroy();
         return NULL;
     }
     if (opts) {
@@ -137,6 +138,7 @@ bgm4_daemon_ctx_t *bgm4_daemon_create(const bgm4_daemon_opts_t *opts) {
     }
     if (pthread_mutex_init(&ctx->cmd_mu, NULL) != 0) {
         free(ctx);
+        bgm4_flex_heap_destroy();
         return NULL;
     }
     ctx->cmd_mu_inited = 1;
@@ -209,6 +211,7 @@ bgm4_daemon_ctx_t *bgm4_daemon_create(const bgm4_daemon_opts_t *opts) {
 
 fail:
     bgm4_daemon_destroy(ctx);
+    bgm4_flex_heap_destroy();
     return NULL;
 }
 
@@ -226,19 +229,21 @@ int bgm4_daemon_start(bgm4_daemon_ctx_t *ctx) {
         bgm4_log(BGM4_LOG_ERROR, "ipc_server_bind failed: %d", rc);
         return rc;
     }
-    int tok_rc = bgm4_atomic_write_file(BGM4_TOKEN_PATH, ctx->token, BGM4_TOKEN_HEX_LEN, 0600);
-    if (tok_rc != 0) {
-        bgm4_log(BGM4_LOG_WARN, "failed to write token file %s: %d", BGM4_TOKEN_PATH, tok_rc);
-    }
+    (void)unlink(BGM4_TOKEN_PATH);
 
     rc = ipc_server_start(ctx->ipc);
     if (rc != 0) {
         bgm4_log(BGM4_LOG_ERROR, "ipc_server_start failed: %d", rc);
         return rc;
     }
+    int tok_rc = bgm4_atomic_write_file(BGM4_TOKEN_PATH, ctx->token, BGM4_TOKEN_HEX_LEN, 0600);
+    if (tok_rc != 0) {
+        bgm4_log(BGM4_LOG_WARN, "failed to write token file %s: %d", BGM4_TOKEN_PATH, tok_rc);
+    }
     rc = net_loader_start(ctx->loader);
     if (rc != 0) {
         bgm4_log(BGM4_LOG_ERROR, "net_loader_start failed: %d", rc);
+        (void)unlink(BGM4_TOKEN_PATH);
         ipc_server_request_stop(ctx->ipc);
         (void)ipc_server_join(ctx->ipc, 500U);
         return rc;
@@ -246,6 +251,7 @@ int bgm4_daemon_start(bgm4_daemon_ctx_t *ctx) {
     rc = audio_engine_start(ctx->audio);
     if (rc != 0) {
         bgm4_log(BGM4_LOG_ERROR, "audio_engine_start failed: %d", rc);
+        (void)unlink(BGM4_TOKEN_PATH);
         net_loader_request_stop(ctx->loader);
         ipc_server_request_stop(ctx->ipc);
         (void)ipc_server_join(ctx->ipc, 500U);
@@ -567,6 +573,20 @@ void bgm4_daemon_on_track_error(bgm4_daemon_ctx_t *ctx, uint32_t epoch, const ch
     if (epoch == atomic_load(&ctx->ring.epoch)) {
         audio_engine_on_track_stop(ctx->audio);
         queue_state_set_status(ctx->queue, BGM4_STATUS_ERROR, err_msg ? err_msg : "playback error");
+        push_metadata(ctx);
+    }
+    pthread_mutex_unlock(&ctx->cmd_mu);
+}
+
+void bgm4_daemon_on_icy_title(bgm4_daemon_ctx_t *ctx, uint32_t epoch, const char *title) {
+    if (!ctx || !title || atomic_load(&ctx->shutdown_requested)) {
+        return;
+    }
+    pthread_mutex_lock(&ctx->cmd_mu);
+    if (!atomic_load(&ctx->shutdown_requested) &&
+        epoch != 0U &&
+        epoch == atomic_load_explicit(&ctx->ring.epoch, memory_order_acquire)) {
+        queue_state_set_icy_title(ctx->queue, title);
         push_metadata(ctx);
     }
     pthread_mutex_unlock(&ctx->cmd_mu);

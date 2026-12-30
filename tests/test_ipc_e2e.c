@@ -413,6 +413,14 @@ int main(void) {
     assert(strstr(resp, "\"schema_version\":1") != NULL);
     assert(strstr(resp, "\"server_boot_id\":\"") != NULL);
     assert(strstr(resp, "\"ram_committed_bytes\":") != NULL);
+    const char *ru_key = strstr(resp, "\"ram_used_bytes\":");
+    assert(ru_key != NULL);
+    double ram_used = strtod(ru_key + strlen("\"ram_used_bytes\":"), NULL);
+    assert(ram_used > 0.0 && ram_used < (double)(21U * 1024U * 1024U));
+    const char *rc_key = strstr(resp, "\"ram_committed_bytes\":");
+    assert(rc_key != NULL);
+    double ram_comm = strtod(rc_key + strlen("\"ram_committed_bytes\":"), NULL);
+    assert(ram_comm >= ram_used);
 
     /* 2. Origin header rejected (403 CSRF guard) */
     snprintf(req, sizeof(req),
@@ -531,6 +539,39 @@ int main(void) {
     strcpy(bad_dl.id, "bad_imgct");
     strcpy(bad_dl.url, "https://imgct.example/d.mp3");
     assert(offline_dl_download_one_sync(dl, &bad_dl, out_local, sizeof(out_local)) < 0);
+    assert(out_local[0] == '\0');
+
+    /* 8b2. Accept application/x-flac & video/mp4; reject truncated Content-Length */
+    const char *fake_flac = "fLaCFAKE_OFFLINE_AUDIO";
+    const char *fake_m4a = "0000ftypM4A_OFFLINE";
+    assert(mock_curl_add_route("xflac.example",
+                               "HTTP/1.1 200 OK\r\nContent-Type: application/x-flac\r\n\r\n",
+                               (const uint8_t *)fake_flac, strlen(fake_flac),
+                               200, 8, 0, CURLE_OK) == 0);
+    assert(mock_curl_add_route("vmp4.example",
+                               "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\n\r\n",
+                               (const uint8_t *)fake_m4a, strlen(fake_m4a),
+                               200, 8, 0, CURLE_OK) == 0);
+    assert(mock_curl_add_route("trunc.example",
+                               "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n",
+                               (const uint8_t *)fake_mp3, strlen(fake_mp3),
+                               200, 8, 0, CURLE_OK) == 0);
+    bgm4_track_t extra_dl;
+    memset(&extra_dl, 0, sizeof(extra_dl));
+    extra_dl.source = BGM4_SOURCE_SUBSONIC;
+    extra_dl.codec = BGM4_CODEC_FLAC;
+    strcpy(extra_dl.id, "ok_xflac");
+    strcpy(extra_dl.url, "https://xflac.example/a.flac");
+    assert(offline_dl_download_one_sync(dl, &extra_dl, out_local, sizeof(out_local)) == 0);
+    assert(access(out_local, F_OK) == 0);
+    extra_dl.codec = BGM4_CODEC_MP3;
+    strcpy(extra_dl.id, "ok_vmp4");
+    strcpy(extra_dl.url, "https://vmp4.example/b.m4a");
+    assert(offline_dl_download_one_sync(dl, &extra_dl, out_local, sizeof(out_local)) == 0);
+    assert(access(out_local, F_OK) == 0);
+    strcpy(extra_dl.id, "bad_trunc");
+    strcpy(extra_dl.url, "https://trunc.example/c.mp3");
+    assert(offline_dl_download_one_sync(dl, &extra_dl, out_local, sizeof(out_local)) == -EIO);
     assert(out_local[0] == '\0');
     assert(offline_dl_sweep_stale_parts(bgm4_path_cache()) == 0);
 

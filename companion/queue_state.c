@@ -1643,6 +1643,9 @@ int bgm4_serialize_tracks_http_response(const bgm4_track_t *tracks, uint32_t cou
         return -EFBIG;
     }
     size_t body_len = sb.len;
+    if (body_len > BGM4_IPC_MAX_BODY_BYTES) {
+        return -EFBIG;
+    }
     char hdr[256];
     int hlen = snprintf(hdr, sizeof(hdr),
                         "HTTP/1.1 200 OK\r\n"

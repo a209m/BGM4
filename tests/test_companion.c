@@ -27,6 +27,7 @@ extern int mock_curl_add_route_ex(const char *match_substr, const char *headers,
 extern void mock_curl_get_stats(int *pause_events, int *resume_events, int *cainfo_seen,
                                 int *redir_restricted, int *icy_alias, int *nosignal);
 extern void mock_curl_get_extra_stats(int *total_requests, int *fresh_connect_seen);
+extern void mock_curl_get_last_range(char *out, size_t out_sz);
 
 typedef struct {
     char title[BGM4_MAX_STR_LEN];
@@ -370,6 +371,7 @@ static void test_flex_heap_1000_track_export(void) {
 
 static void test_net_loader_errors_retry_and_wake(void) {
     (void)unlink(bgm4_path_state());
+    (void)unlink(bgm4_path_config());
     sink_state_t sink;
     memset(&sink, 0, sizeof(sink));
     bgm4_daemon_opts_t opts;
@@ -475,7 +477,6 @@ static void test_net_loader_errors_retry_and_wake(void) {
                                   NULL, 0, 200, 64, 0, CURLE_RECV_ERROR, 1, NULL) == 0);
     assert(mock_curl_add_route_ex("retry.example", "ICY 200 OK\r\n\r\n",
                                   wav, wav_len, 200, 4096, 0, CURLE_OK, 0, NULL) == 0);
-    free(wav);
     atomic_store(&sink.frames_written, 0);
     memset(&t, 0, sizeof(t));
     strcpy(t.id, "retry1");
@@ -492,6 +493,130 @@ static void test_net_loader_errors_retry_and_wake(void) {
         nanosleep(&ts, NULL);
     } while (now_ms() < dl);
     assert(reqs >= 2 && (now_ms() - retry_t0) >= 450ULL && atomic_load(&sink.frames_written) >= 1024);
+
+    /* 3c. Non-ICY mid-track CURLE_RECV_ERROR (56) resumes cleanly with HTTP 206 */
+    assert(wav_len > 4096U);
+    mock_curl_reset();
+    assert(mock_curl_add_route_ex("resume206.example", "HTTP/1.1 200 OK\r\n\r\n",
+                                  wav, 4096U, 200, 2048, 0, CURLE_RECV_ERROR, 1, NULL) == 0);
+    assert(mock_curl_add_route_ex("resume206.example", "HTTP/1.1 206 Partial Content\r\n\r\n",
+                                  wav + 4096U, wav_len - 4096U, 206, 4096, 0, CURLE_OK, 0, NULL) == 0);
+    atomic_store(&sink.frames_written, 0);
+    memset(&t, 0, sizeof(t));
+    strcpy(t.id, "res206");
+    t.source = BGM4_SOURCE_SUBSONIC;
+    t.codec = BGM4_CODEC_WAV;
+    strcpy(t.url, "https://resume206.example/track.wav");
+    assert(bgm4_daemon_cmd_play_track(ctx, &t, 0) == 0);
+    dl = now_ms() + 2500;
+    do {
+        mock_curl_get_extra_stats(&reqs, &fresh);
+        if (reqs >= 2 && atomic_load(&sink.frames_written) >= 1024) break;
+        struct timespec ts = { 0, 20000000L };
+        nanosleep(&ts, NULL);
+    } while (now_ms() < dl);
+    assert(reqs >= 2 && atomic_load(&sink.frames_written) >= 1024);
+    char last_range[64];
+    mock_curl_get_last_range(last_range, sizeof(last_range));
+    assert(strcmp(last_range, "4096-") == 0);
+
+    /* 3c2. Zero-byte transient retry preserves resume offset (4096-) across retries */
+    mock_curl_reset();
+    assert(mock_curl_add_route_ex("resume0b.example", "HTTP/1.1 200 OK\r\n\r\n",
+                                  wav, 4096U, 200, 2048, 0, CURLE_RECV_ERROR, 1, NULL) == 0);
+    assert(mock_curl_add_route_ex("resume0b.example", "HTTP/1.1 206 Partial Content\r\n\r\n",
+                                  NULL, 0, 206, 64, 0, CURLE_COULDNT_CONNECT, 1, NULL) == 0);
+    assert(mock_curl_add_route_ex("resume0b.example", "HTTP/1.1 206 Partial Content\r\n\r\n",
+                                  wav + 4096U, wav_len - 4096U, 206, 4096, 0, CURLE_OK, 0, NULL) == 0);
+    atomic_store(&sink.frames_written, 0);
+    memset(&t, 0, sizeof(t));
+    strcpy(t.id, "res0b");
+    t.source = BGM4_SOURCE_SUBSONIC;
+    t.codec = BGM4_CODEC_WAV;
+    strcpy(t.url, "https://resume0b.example/track.wav");
+    assert(bgm4_daemon_cmd_play_track(ctx, &t, 0) == 0);
+    dl = now_ms() + 3500;
+    do {
+        mock_curl_get_extra_stats(&reqs, &fresh);
+        if (reqs >= 3 && atomic_load(&sink.frames_written) >= 1024) break;
+        struct timespec ts = { 0, 20000000L };
+        nanosleep(&ts, NULL);
+    } while (now_ms() < dl);
+    assert(reqs >= 3 && atomic_load(&sink.frames_written) >= 1024);
+    mock_curl_get_last_range(last_range, sizeof(last_range));
+    assert(strcmp(last_range, "4096-") == 0);
+
+    /* 3d. Non-ICY mid-track resume rejects HTTP 200 when 206 is required */
+    mock_curl_reset();
+    assert(mock_curl_add_route_ex("resume200.example", "HTTP/1.1 200 OK\r\n\r\n",
+                                  wav, 4096U, 200, 2048, 0, CURLE_RECV_ERROR, 1, NULL) == 0);
+    assert(mock_curl_add_route_ex("resume200.example", "HTTP/1.1 200 OK\r\n\r\n",
+                                  wav, wav_len, 200, 4096, 0, CURLE_OK, 0, NULL) == 0);
+    memset(&t, 0, sizeof(t));
+    strcpy(t.id, "res200");
+    t.source = BGM4_SOURCE_SUBSONIC;
+    t.codec = BGM4_CODEC_WAV;
+    strcpy(t.url, "https://resume200.example/track.wav");
+    assert(bgm4_daemon_cmd_play_track(ctx, &t, 0) == 0);
+    dl = now_ms() + 2500;
+    do {
+        queue_state_get_snapshot(bgm4_daemon_queue(ctx), &st);
+        mock_curl_get_extra_stats(&reqs, &fresh);
+        if (reqs >= 2 && st.status == BGM4_STATUS_ERROR) break;
+        struct timespec ts = { 0, 20000000L };
+        nanosleep(&ts, NULL);
+    } while (now_ms() < dl);
+    assert(reqs >= 2 && st.status == BGM4_STATUS_ERROR && strstr(st.last_error, "206") != NULL);
+    mock_curl_get_last_range(last_range, sizeof(last_range));
+    assert(strcmp(last_range, "4096-") == 0);
+
+    /* 3d2. Non-ICY resume hitting HTTP 416 treats tail as clean EOF */
+    mock_curl_reset();
+    assert(mock_curl_add_route_ex("resume416.example", "HTTP/1.1 200 OK\r\n\r\n",
+                                  wav, wav_len, 200, 4096, 0, CURLE_RECV_ERROR, 1, NULL) == 0);
+    assert(mock_curl_add_route_ex("resume416.example", "HTTP/1.1 416 Range Not Satisfiable\r\n\r\n",
+                                  NULL, 0, 416, 64, 0, CURLE_OK, 0, NULL) == 0);
+    free(wav);
+    atomic_store(&sink.frames_written, 0);
+    memset(&t, 0, sizeof(t));
+    strcpy(t.id, "res416");
+    t.source = BGM4_SOURCE_SUBSONIC;
+    t.codec = BGM4_CODEC_WAV;
+    strcpy(t.url, "https://resume416.example/track.wav");
+    assert(bgm4_daemon_cmd_play_track(ctx, &t, 0) == 0);
+    dl = now_ms() + 2500;
+    do {
+        queue_state_get_snapshot(bgm4_daemon_queue(ctx), &st);
+        mock_curl_get_extra_stats(&reqs, &fresh);
+        if (reqs >= 2 && st.status == BGM4_STATUS_STOPPED &&
+            atomic_load(&sink.frames_written) >= 1024) break;
+        struct timespec ts = { 0, 20000000L };
+        nanosleep(&ts, NULL);
+    } while (now_ms() < dl);
+    assert(reqs >= 2 && st.status == BGM4_STATUS_STOPPED &&
+           atomic_load(&sink.frames_written) >= 1024);
+
+    /* 3e. bgm4_serialize_tracks_http_response enforces BGM4_IPC_MAX_BODY_BYTES (-EFBIG) */
+    bgm4_track_t *big_tracks = (bgm4_track_t *)calloc(BGM4_QUEUE_MAX_TRACKS, sizeof(*big_tracks));
+    assert(big_tracks != NULL);
+    for (uint32_t i = 0; i < BGM4_QUEUE_MAX_TRACKS; i++) {
+        snprintf(big_tracks[i].id, sizeof(big_tracks[i].id), "big_%u", i);
+        memset(big_tracks[i].title, '"', sizeof(big_tracks[i].title) - 1U);
+        memset(big_tracks[i].artist, '\\', sizeof(big_tracks[i].artist) - 1U);
+        memset(big_tracks[i].album, '"', sizeof(big_tracks[i].album) - 1U);
+        memset(big_tracks[i].url, '"', sizeof(big_tracks[i].url) - 1U);
+        memcpy(big_tracks[i].url, "https://x.example/", 18U);
+        memset(big_tracks[i].local_path, '\\', sizeof(big_tracks[i].local_path) - 1U);
+        memset(big_tracks[i].art_path, '"', sizeof(big_tracks[i].art_path) - 1U);
+    }
+    char *big_resp = NULL;
+    size_t big_len = 0;
+    int big_flex = 0;
+    assert(bgm4_serialize_tracks_http_response(big_tracks, BGM4_QUEUE_MAX_TRACKS,
+                                               "boot", 1, 1ULL,
+                                               &big_resp, &big_len, &big_flex) == -EFBIG);
+    assert(big_resp == NULL);
+    free(big_tracks);
 
     /* 4. Stale expected_epoch returns 0 on non-empty stream ring */
     bgm4_stream_ring_t *r = bgm4_daemon_ring(ctx);

@@ -66,6 +66,7 @@ typedef struct {
     _Atomic int curl_paused_waiting;
     pthread_mutex_t wait_mu;
     pthread_cond_t wait_cv;
+    int wait_use_monotonic;
 } bgm4_stream_ring_t;
 
 /* SPSC lock-free PCM ring (stereo S16LE @ 48 kHz). */
@@ -262,6 +263,7 @@ int bgm4_daemon_cmd_volume(bgm4_daemon_ctx_t *ctx, int volume);
 int bgm4_daemon_cmd_mode(bgm4_daemon_ctx_t *ctx, int shuffle, bgm4_repeat_mode_t repeat);
 void bgm4_daemon_on_track_eof(bgm4_daemon_ctx_t *ctx, uint32_t epoch);
 void bgm4_daemon_on_track_error(bgm4_daemon_ctx_t *ctx, uint32_t epoch, const char *err_msg);
+void bgm4_daemon_on_icy_title(bgm4_daemon_ctx_t *ctx, uint32_t epoch, const char *title);
 void bgm4_daemon_notify_ring_space(bgm4_daemon_ctx_t *ctx);
 int bgm4_daemon_pcm_sink_write(bgm4_daemon_ctx_t *ctx, const int16_t *pcm, uint32_t frames);
 void bgm4_daemon_pcm_sink_close(bgm4_daemon_ctx_t *ctx);

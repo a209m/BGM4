@@ -14,6 +14,7 @@ typedef void CURLM;
 
 typedef int CURLcode;
 typedef int CURLMcode;
+typedef int64_t curl_off_t;
 
 #define LIBCURL_VERSION_NUM 0x080701
 
@@ -51,6 +52,7 @@ typedef int CURLMcode;
 #define CURLINFO_EFFECTIVE_URL 0x100001
 #define CURLINFO_CONTENT_TYPE  0x100012
 #define CURLINFO_RESPONSE_CODE 0x200002
+#define CURLINFO_CONTENT_LENGTH_DOWNLOAD_T 0x60000f
 
 #define CURLMSG_DONE 1
 

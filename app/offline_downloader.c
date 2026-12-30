@@ -77,6 +77,42 @@ static void init_curl_global_once(void) {
     (void)curl_global_init(CURL_GLOBAL_DEFAULT);
 }
 
+#if !(defined(LIBCURL_VERSION_NUM) && LIBCURL_VERSION_NUM >= 0x074d00)
+static pthread_mutex_t g_cacert_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_cacert_verified = 0;
+
+static int ensure_cacert_file(const char *ca_path) {
+    pthread_mutex_lock(&g_cacert_mu);
+    struct stat ca_st;
+    int st_ok = (stat(ca_path, &ca_st) == 0);
+    int rc = 0;
+    if (!g_cacert_verified || !st_ok || ca_st.st_size < 0 ||
+        (size_t)ca_st.st_size != bgm4_cacert_pem_len) {
+        int matches = 0;
+        if (st_ok && ca_st.st_size >= 0 &&
+            (size_t)ca_st.st_size == bgm4_cacert_pem_len) {
+            char *buf = NULL;
+            size_t blen = 0;
+            if (bgm4_read_file_bounded(ca_path, bgm4_cacert_pem_len, &buf, &blen) == 0 && buf) {
+                if (blen == bgm4_cacert_pem_len &&
+                    memcmp(buf, bgm4_cacert_pem, bgm4_cacert_pem_len) == 0) {
+                    matches = 1;
+                }
+            }
+            free(buf);
+        }
+        if (!matches) {
+            rc = bgm4_atomic_write_file(ca_path, bgm4_cacert_pem, bgm4_cacert_pem_len, 0644);
+        }
+        if (rc == 0) {
+            g_cacert_verified = 1;
+        }
+    }
+    pthread_mutex_unlock(&g_cacert_mu);
+    return rc;
+}
+#endif
+
 static void copy_str(char *dst, size_t dst_sz, const char *src) {
     if (!dst || dst_sz == 0) return;
     if (!src) {
@@ -186,7 +222,10 @@ static int is_bad_content_type(const char *raw) {
     }
     if (strncmp(mime, "audio/", 6) == 0 ||
         strcmp(mime, "application/octet-stream") == 0 ||
-        strcmp(mime, "application/ogg") == 0) {
+        strcmp(mime, "application/ogg") == 0 ||
+        strcmp(mime, "application/x-flac") == 0 ||
+        strcmp(mime, "application/mp4") == 0 ||
+        strcmp(mime, "video/mp4") == 0) {
         return 0;
     }
     return 1;
@@ -557,17 +596,14 @@ int offline_dl_download_one_sync(bgm4_offline_dl_t *dl, const bgm4_track_t *trac
         record_dl_failure(dl, BGM4_DL_ERROR, "cacert path too long");
         return -ENAMETOOLONG;
     }
-    struct stat ca_st;
-    if (stat(ca_path, &ca_st) != 0 || (size_t)ca_st.st_size != bgm4_cacert_pem_len) {
-        int crc = bgm4_atomic_write_file(ca_path, bgm4_cacert_pem, bgm4_cacert_pem_len, 0644);
-        if (crc != 0) {
-            curl_easy_cleanup(curl);
-            bgm4_secure_zero(dl_url, sizeof(dl_url));
-            close(fd);
-            unlink(part_path);
-            record_dl_failure(dl, BGM4_DL_ERROR, "failed to write cacert.pem");
-            return crc;
-        }
+    int crc = ensure_cacert_file(ca_path);
+    if (crc != 0) {
+        curl_easy_cleanup(curl);
+        bgm4_secure_zero(dl_url, sizeof(dl_url));
+        close(fd);
+        unlink(part_path);
+        record_dl_failure(dl, BGM4_DL_ERROR, "failed to write cacert.pem");
+        return crc;
     }
     DL_SETOPT(curl, CURLOPT_CAINFO, ca_path);
 #endif
@@ -637,6 +673,10 @@ int offline_dl_download_one_sync(bgm4_offline_dl_t *dl, const bgm4_track_t *trac
         ct_info && ct_info[0] != '\0') {
         ct_bad = is_bad_content_type(ct_info);
     }
+#ifdef CURLINFO_CONTENT_LENGTH_DOWNLOAD_T
+    curl_off_t expected_len = -1;
+    CURLcode cl_rc = curl_easy_getinfo(curl, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &expected_len);
+#endif
     curl_easy_cleanup(curl);
     bgm4_secure_zero(dl_url, sizeof(dl_url));
 
@@ -660,6 +700,15 @@ int offline_dl_download_one_sync(bgm4_offline_dl_t *dl, const bgm4_track_t *trac
         record_dl_failure(dl, BGM4_DL_ERROR, "empty response body");
         return -EPROTO;
     }
+#ifdef CURLINFO_CONTENT_LENGTH_DOWNLOAD_T
+    if (cl_rc == CURLE_OK && expected_len > 0 &&
+        xctx.bytes_written != (uint64_t)expected_len) {
+        close(fd);
+        unlink(part_path);
+        record_dl_failure(dl, BGM4_DL_ERROR, "truncated download");
+        return -EIO;
+    }
+#endif
     if (!xctx.sniff_done && xctx.sniff_len > 0 &&
         is_bad_payload_prefix(xctx.sniff_buf, xctx.sniff_len)) {
         close(fd);

@@ -127,6 +127,10 @@ void bgm4_log(bgm4_log_level_t level, const char *fmt, ...) {
     bgm4_stdio_unlock();
 }
 
+static int normalize_neg_err(int rc) {
+    return (rc == 0 || rc < 0) ? rc : -rc;
+}
+
 int bgm4_thread_spawn(pthread_t *thread, size_t stack_bytes, const char *name,
                       void *(*entry)(void *), void *arg) {
     if (!thread || !entry) {
@@ -152,25 +156,25 @@ int bgm4_thread_spawn(pthread_t *thread, size_t stack_bytes, const char *name,
     /* [⚠️ UNVERIFIED] Confirm scePthreadAttrSetstacksize ABI on target OpenOrbis headers. */
     OrbisPthreadAttr attr = NULL;
     int rc = scePthreadAttrInit(&attr);
-    if (rc != 0) return rc;
+    if (rc != 0) return normalize_neg_err(rc);
     rc = scePthreadAttrSetstacksize(&attr, stack_bytes);
     if (rc != 0) {
         scePthreadAttrDestroy(&attr);
-        return rc;
+        return normalize_neg_err(rc);
     }
     rc = scePthreadCreate((OrbisPthread *)thread, &attr, entry, arg, name ? name : "bgm4");
     scePthreadAttrDestroy(&attr);
-    return rc;
+    return normalize_neg_err(rc);
 #else
     pthread_attr_t attr;
     int rc = pthread_attr_init(&attr);
-    if (rc != 0) return -rc;
+    if (rc != 0) return normalize_neg_err(rc);
     rc = pthread_attr_setstacksize(&attr, stack_bytes);
     if (rc == 0) {
         rc = pthread_create(thread, &attr, entry, arg);
     }
     pthread_attr_destroy(&attr);
-    return (rc == 0) ? 0 : -rc;
+    return normalize_neg_err(rc);
 #endif
 }
 
@@ -445,17 +449,40 @@ void *bgm4_tracked_alloc(size_t size) {
         return NULL;
     }
     size_t hdr_sz = align16(sizeof(bgm4_ext_hdr_t));
-    if (hdr_sz == 0U || size > SIZE_MAX - hdr_sz) {
+    if (hdr_sz == 0U || hdr_sz >= BGM4_TRACKED_EXT_BUDGET ||
+        size > BGM4_TRACKED_EXT_BUDGET - hdr_sz) {
         return NULL;
     }
-    unsigned char *raw = (unsigned char *)malloc(hdr_sz + size);
+    size_t total = hdr_sz + size;
+    uint64_t cur = atomic_load_explicit(&g_ext_used, memory_order_acquire);
+    for (;;) {
+        if (cur > BGM4_TRACKED_EXT_BUDGET ||
+            (uint64_t)total > (uint64_t)BGM4_TRACKED_EXT_BUDGET - cur) {
+            return NULL;
+        }
+        if (atomic_compare_exchange_weak_explicit(&g_ext_used, &cur,
+                                                  cur + (uint64_t)total,
+                                                  memory_order_acq_rel,
+                                                  memory_order_acquire)) {
+            break;
+        }
+    }
+    unsigned char *raw = (unsigned char *)malloc(total);
     if (!raw) {
+        uint64_t used = atomic_load_explicit(&g_ext_used, memory_order_acquire);
+        for (;;) {
+            uint64_t next = (used >= (uint64_t)total) ? (used - (uint64_t)total) : 0U;
+            if (atomic_compare_exchange_weak_explicit(&g_ext_used, &used, next,
+                                                      memory_order_acq_rel,
+                                                      memory_order_acquire)) {
+                break;
+            }
+        }
         return NULL;
     }
     bgm4_ext_hdr_t *hdr = (bgm4_ext_hdr_t *)raw;
-    hdr->size = size;
+    hdr->size = total;
     hdr->magic = BGM4_EXT_MAGIC;
-    atomic_fetch_add_explicit(&g_ext_used, (uint64_t)size, memory_order_acq_rel);
     update_total_peak();
     return raw + hdr_sz;
 }

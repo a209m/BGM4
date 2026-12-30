@@ -38,14 +38,16 @@ struct bgm4_audio_engine {
 
     pthread_t thread;
     int started;
-    int join_timed_out;
+    _Atomic int join_timed_out;
     pthread_mutex_t state_mu;
     pthread_cond_t state_cv;
+    int state_cv_monotonic;
     _Atomic int thread_done;
     _Atomic int stop_requested;
 
     pthread_mutex_t cmd_mu;
     pthread_cond_t cmd_cv;
+    int cmd_cv_monotonic;
     int cmd_pending;
     int cmd_stop;
     uint32_t cmd_epoch;
@@ -100,8 +102,25 @@ static void ae_free_mem(void *ptr, int use_flex) {
     }
 }
 
-static void ae_deadline_after_ns(struct timespec *ts, long add_ns) {
-    clock_gettime(CLOCK_REALTIME, ts);
+static int ae_cond_init_monotonic(pthread_cond_t *cv, int *out_use_mono) {
+    *out_use_mono = 0;
+#if !defined(__ORBIS__) && !defined(__APPLE__) && defined(CLOCK_MONOTONIC)
+    pthread_condattr_t cattr;
+    if (pthread_condattr_init(&cattr) == 0) {
+        int attr_rc = pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
+        if (attr_rc == 0 && pthread_cond_init(cv, &cattr) == 0) {
+            pthread_condattr_destroy(&cattr);
+            *out_use_mono = 1;
+            return 0;
+        }
+        pthread_condattr_destroy(&cattr);
+    }
+#endif
+    return pthread_cond_init(cv, NULL);
+}
+
+static void ae_deadline_after_ns(struct timespec *ts, long add_ns, int use_monotonic) {
+    clock_gettime(use_monotonic ? CLOCK_MONOTONIC : CLOCK_REALTIME, ts);
     ts->tv_nsec += add_ns;
     while (ts->tv_nsec >= 1000000000L) {
         ts->tv_sec += 1;
@@ -109,8 +128,8 @@ static void ae_deadline_after_ns(struct timespec *ts, long add_ns) {
     }
 }
 
-static void ae_deadline_after_ms(struct timespec *ts, uint32_t ms) {
-    clock_gettime(CLOCK_REALTIME, ts);
+static void ae_deadline_after_ms(struct timespec *ts, uint32_t ms, int use_monotonic) {
+    clock_gettime(use_monotonic ? CLOCK_MONOTONIC : CLOCK_REALTIME, ts);
     ts->tv_sec += (time_t)(ms / 1000U);
     ts->tv_nsec += (long)(ms % 1000U) * 1000000L;
     if (ts->tv_nsec >= 1000000000L) {
@@ -174,7 +193,7 @@ int stream_ring_init(bgm4_stream_ring_t *r) {
         memset(r, 0, sizeof(*r));
         return -ENOMEM;
     }
-    if (pthread_cond_init(&r->wait_cv, NULL) != 0) {
+    if (ae_cond_init_monotonic(&r->wait_cv, &r->wait_use_monotonic) != 0) {
         pthread_mutex_destroy(&r->wait_mu);
         ae_free_mem(r->buf, use_flex);
         ae_free_mem(r->probe, use_flex);
@@ -306,7 +325,7 @@ uint32_t stream_ring_write(bgm4_stream_ring_t *r, const uint8_t *data, uint32_t 
     atomic_store_explicit(&r->total_bytes_pushed, pushed + (uint64_t)to_write, memory_order_release);
     atomic_store_explicit(&r->head, head + to_write, memory_order_release);
 
-    if (used < (r->cap / 4U)) {
+    if (to_write > 0U) {
         pthread_cond_broadcast(&r->wait_cv);
     }
     pthread_mutex_unlock(&r->wait_mu);
@@ -613,7 +632,7 @@ static uint64_t ae_bytes_available(const bgm4_audio_engine_t *ae,
 static void ae_wait_ring_15ms(bgm4_audio_engine_t *ae, int check_eof) {
     bgm4_stream_ring_t *r = ae->ring;
     struct timespec ts;
-    ae_deadline_after_ns(&ts, AE_WAIT_SLICE_NS);
+    ae_deadline_after_ns(&ts, AE_WAIT_SLICE_NS, r->wait_use_monotonic);
     pthread_mutex_lock(&r->wait_mu);
     if (!ae_is_cancelled(ae)) {
         int eof = check_eof ? atomic_load_explicit(&r->eof, memory_order_acquire) : 0;
@@ -735,6 +754,24 @@ static ma_result audio_engine_on_read(ma_decoder *pDecoder, void *pBufferOut,
     return (total_read == 0) ? MA_AT_END : MA_SUCCESS;
 }
 
+static int safe_add_nonneg_i64(uint64_t base, int64_t off, uint64_t *out) {
+    if (base > (uint64_t)INT64_MAX) {
+        return -1;
+    }
+    int64_t cur = (int64_t)base;
+    if (off > 0) {
+        if (cur > INT64_MAX - off) {
+            return -1;
+        }
+    } else if (off < 0) {
+        if (off < -cur) {
+            return -1;
+        }
+    }
+    *out = (uint64_t)(cur + off);
+    return 0;
+}
+
 static ma_result audio_engine_on_seek(ma_decoder *pDecoder, ma_int64 byteOffset,
                                       ma_seek_origin origin) {
     bgm4_audio_engine_t *ae = (bgm4_audio_engine_t *)pDecoder->pUserData;
@@ -758,43 +795,27 @@ static ma_result audio_engine_on_seek(ma_decoder *pDecoder, ma_int64 byteOffset,
     (void)ae_bytes_available_locked(ae, &head, &pf, &tail, &ring_end);
     int eof = atomic_load_explicit(&r->eof, memory_order_acquire);
 
-    int64_t target = -1;
+    uint64_t utarget = 0ULL;
     if (origin == ma_seek_origin_start) {
-        target = (int64_t)byteOffset;
+        if (byteOffset < 0) {
+            pthread_mutex_unlock(&r->wait_mu);
+            return MA_BAD_SEEK;
+        }
+        utarget = (uint64_t)byteOffset;
     } else if (origin == ma_seek_origin_current) {
-        if (ae->stream_pos > (uint64_t)INT64_MAX) {
+        if (safe_add_nonneg_i64(ae->stream_pos, (int64_t)byteOffset, &utarget) != 0) {
             pthread_mutex_unlock(&r->wait_mu);
             return MA_BAD_SEEK;
         }
-        int64_t cur = (int64_t)ae->stream_pos;
-        if ((byteOffset > 0 && cur > INT64_MAX - (int64_t)byteOffset) ||
-            (byteOffset < 0 && cur < -(int64_t)byteOffset)) {
-            pthread_mutex_unlock(&r->wait_mu);
-            return MA_BAD_SEEK;
-        }
-        target = cur + (int64_t)byteOffset;
     } else if (origin == ma_seek_origin_end) {
-        if (!eof || ring_end > (uint64_t)INT64_MAX) {
+        if (!eof || safe_add_nonneg_i64(ring_end, (int64_t)byteOffset, &utarget) != 0) {
             pthread_mutex_unlock(&r->wait_mu);
             return MA_BAD_SEEK;
         }
-        int64_t end = (int64_t)ring_end;
-        if ((byteOffset > 0 && end > INT64_MAX - (int64_t)byteOffset) ||
-            (byteOffset < 0 && end < -(int64_t)byteOffset)) {
-            pthread_mutex_unlock(&r->wait_mu);
-            return MA_BAD_SEEK;
-        }
-        target = end + (int64_t)byteOffset;
     } else {
         pthread_mutex_unlock(&r->wait_mu);
         return MA_BAD_SEEK;
     }
-
-    if (target < 0) {
-        pthread_mutex_unlock(&r->wait_mu);
-        return MA_BAD_SEEK;
-    }
-    uint64_t utarget = (uint64_t)target;
 
     if (utarget < (uint64_t)pf) {
         ae->stream_pos = utarget;
@@ -878,7 +899,7 @@ static void ae_report_error(bgm4_audio_engine_t *ae, const char *msg) {
 
 static void ae_wait_cmd_slice(bgm4_audio_engine_t *ae, long ns) {
     struct timespec ts;
-    ae_deadline_after_ns(&ts, ns);
+    ae_deadline_after_ns(&ts, ns, ae->cmd_cv_monotonic);
     pthread_mutex_lock(&ae->cmd_mu);
     if (!ae->cmd_pending && !atomic_load_explicit(&ae->stop_requested, memory_order_acquire)) {
         pthread_cond_timedwait(&ae->cmd_cv, &ae->cmd_mu, &ts);
@@ -1129,7 +1150,7 @@ bgm4_audio_engine_t *audio_engine_create(bgm4_daemon_ctx_t *ctx, bgm4_stream_rin
         ae_free_mem(ae, use_flex);
         return NULL;
     }
-    if (pthread_cond_init(&ae->state_cv, NULL) != 0) {
+    if (ae_cond_init_monotonic(&ae->state_cv, &ae->state_cv_monotonic) != 0) {
         pthread_mutex_destroy(&ae->state_mu);
         ae_free_mem(ae->pcm_ring.samples, use_flex);
         ae_free_mem(ae, use_flex);
@@ -1142,7 +1163,7 @@ bgm4_audio_engine_t *audio_engine_create(bgm4_daemon_ctx_t *ctx, bgm4_stream_rin
         ae_free_mem(ae, use_flex);
         return NULL;
     }
-    if (pthread_cond_init(&ae->cmd_cv, NULL) != 0) {
+    if (ae_cond_init_monotonic(&ae->cmd_cv, &ae->cmd_cv_monotonic) != 0) {
         pthread_mutex_destroy(&ae->cmd_mu);
         pthread_cond_destroy(&ae->state_cv);
         pthread_mutex_destroy(&ae->state_mu);
@@ -1153,6 +1174,7 @@ bgm4_audio_engine_t *audio_engine_create(bgm4_daemon_ctx_t *ctx, bgm4_stream_rin
 
     atomic_init(&ae->pcm_ring.head_frames, 0U);
     atomic_init(&ae->pcm_ring.tail_frames, 0U);
+    atomic_init(&ae->join_timed_out, 0);
     atomic_init(&ae->thread_done, 0);
     atomic_init(&ae->stop_requested, 0);
     atomic_init(&ae->cancel_gen, 0U);
@@ -1168,7 +1190,7 @@ void audio_engine_destroy(bgm4_audio_engine_t *ae) {
     if (!ae) {
         return;
     }
-    if (ae->join_timed_out) {
+    if (atomic_load_explicit(&ae->join_timed_out, memory_order_acquire)) {
         bgm4_log(BGM4_LOG_WARN,
                  "audio_engine: previous join timed out; skipping destroy to avoid UAF");
         return;
@@ -1176,7 +1198,7 @@ void audio_engine_destroy(bgm4_audio_engine_t *ae) {
     if (ae->started) {
         audio_engine_request_stop(ae);
         int jrc = audio_engine_join(ae, 2000U);
-        if (jrc != 0 || ae->join_timed_out) {
+        if (jrc != 0 || atomic_load_explicit(&ae->join_timed_out, memory_order_acquire)) {
             bgm4_log(BGM4_LOG_WARN,
                      "audio_engine: join failed (%d); skipping destroy to avoid UAF", jrc);
             return;
@@ -1199,6 +1221,7 @@ int audio_engine_start(bgm4_audio_engine_t *ae) {
     if (ae->started) {
         return 0;
     }
+    atomic_store_explicit(&ae->join_timed_out, 0, memory_order_release);
     atomic_store_explicit(&ae->stop_requested, 0, memory_order_release);
     atomic_store_explicit(&ae->thread_done, 0, memory_order_release);
     int rc = bgm4_thread_spawn(&ae->thread, BGM4_DEFAULT_THREAD_STACK,
@@ -1231,7 +1254,7 @@ int audio_engine_join(bgm4_audio_engine_t *ae, uint32_t timeout_ms) {
 
     struct timespec ts;
     if (timeout_ms > 0U) {
-        ae_deadline_after_ms(&ts, timeout_ms);
+        ae_deadline_after_ms(&ts, timeout_ms, ae->state_cv_monotonic);
     }
 
     pthread_mutex_lock(&ae->state_mu);
@@ -1241,7 +1264,7 @@ int audio_engine_join(bgm4_audio_engine_t *ae, uint32_t timeout_ms) {
         } else {
             int rc = pthread_cond_timedwait(&ae->state_cv, &ae->state_mu, &ts);
             if (rc == ETIMEDOUT && !atomic_load_explicit(&ae->thread_done, memory_order_acquire)) {
-                ae->join_timed_out = 1;
+                atomic_store_explicit(&ae->join_timed_out, 1, memory_order_release);
                 pthread_mutex_unlock(&ae->state_mu);
                 return -ETIMEDOUT;
             }
@@ -1253,7 +1276,7 @@ int audio_engine_join(bgm4_audio_engine_t *ae, uint32_t timeout_ms) {
     if (jrc != 0) {
         return -jrc;
     }
-    ae->join_timed_out = 0;
+    atomic_store_explicit(&ae->join_timed_out, 0, memory_order_release);
     ae->started = 0;
     return 0;
 }
