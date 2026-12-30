@@ -110,6 +110,8 @@ static int g_icy_alias_seen = 0;
 static int g_nosignal_seen = 0;
 static int g_total_requests = 0;
 static int g_fresh_connect_seen = 0;
+static int g_fail_pause_count = 0;
+static int g_fail_low_speed_count = 0;
 static char g_last_range[64];
 
 void mock_curl_reset(void) {
@@ -128,7 +130,21 @@ void mock_curl_reset(void) {
     g_nosignal_seen = 0;
     g_total_requests = 0;
     g_fresh_connect_seen = 0;
+    g_fail_pause_count = 0;
+    g_fail_low_speed_count = 0;
     g_last_range[0] = '\0';
+    pthread_mutex_unlock(&g_mock_mu);
+}
+
+void mock_curl_fail_next_pause(int count) {
+    pthread_mutex_lock(&g_mock_mu);
+    g_fail_pause_count = count > 0 ? count : 0;
+    pthread_mutex_unlock(&g_mock_mu);
+}
+
+void mock_curl_fail_next_low_speed_setopt(int count) {
+    pthread_mutex_lock(&g_mock_mu);
+    g_fail_low_speed_count = count > 0 ? count : 0;
     pthread_mutex_unlock(&g_mock_mu);
 }
 
@@ -332,6 +348,8 @@ static void bind_route_locked(mock_easy_t *e) {
                     sizeof(e->effective_url_override) - 1);
             parse_mock_content_type(e);
             parse_mock_content_length(e);
+            strncpy(g_last_range, e->range_hdr ? e->range_hdr : "", sizeof(g_last_range) - 1U);
+            g_last_range[sizeof(g_last_range) - 1U] = '\0';
             return;
         }
     }
@@ -506,6 +524,20 @@ CURLcode curl_easy_setopt(CURL *curl, CURLoption option, ...) {
             e->protocols = s ? strdup(s) : NULL;
             break;
         }
+        case CURLOPT_LOW_SPEED_TIME: {
+            long v = va_arg(ap, long);
+            if (v > 0L) {
+                pthread_mutex_lock(&g_mock_mu);
+                if (g_fail_low_speed_count > 0) {
+                    g_fail_low_speed_count--;
+                    pthread_mutex_unlock(&g_mock_mu);
+                    va_end(ap);
+                    return CURLE_WRITE_ERROR;
+                }
+                pthread_mutex_unlock(&g_mock_mu);
+            }
+            break;
+        }
         default:
             /* Ignore numeric flags like FOLLOWLOCATION, MAXREDIRS, NOPROGRESS, LOW_SPEED_*. */
             (void)va_arg(ap, void *);
@@ -637,10 +669,19 @@ CURLcode curl_easy_getinfo(CURL *curl, int info, ...) {
 CURLcode curl_easy_pause(CURL *handle, int bitmask) {
     mock_easy_t *e = (mock_easy_t *)handle;
     if (!e) return CURLE_WRITE_ERROR;
-    if (bitmask == CURLPAUSE_CONT && atomic_exchange(&e->paused, 0)) {
+    if (bitmask == CURLPAUSE_CONT) {
         pthread_mutex_lock(&g_mock_mu);
-        g_resume_events++;
+        if (g_fail_pause_count > 0) {
+            g_fail_pause_count--;
+            pthread_mutex_unlock(&g_mock_mu);
+            return CURLE_WRITE_ERROR;
+        }
         pthread_mutex_unlock(&g_mock_mu);
+        if (atomic_exchange(&e->paused, 0)) {
+            pthread_mutex_lock(&g_mock_mu);
+            g_resume_events++;
+            pthread_mutex_unlock(&g_mock_mu);
+        }
     } else if (bitmask & CURLPAUSE_RECV) {
         atomic_store(&e->paused, 1);
     }

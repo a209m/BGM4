@@ -431,6 +431,10 @@ struct bgm4_net_loader {
     uint64_t active_range_base;
     uint64_t active_resume_offset;
     int active_expect_206;
+    int active_range_unsupported;
+    uint64_t active_stream_pushed;
+    uint64_t active_skip_remaining;
+    uint64_t active_skip_initial;
     int active_has_content_range;
     uint64_t active_cr_start;
     uint64_t active_stream_start_ms;
@@ -970,6 +974,7 @@ static size_t stream_write_cb(char *ptr, size_t size, size_t nmemb, void *userda
         return 0;
     }
     size_t total = size * nmemb;
+    size_t orig_total = total;
     if (!nl || stream_epoch_cancelled(nl)) {
         return 0;
     }
@@ -993,6 +998,9 @@ static size_t stream_write_cb(char *ptr, size_t size, size_t nmemb, void *userda
     if (!nl->active_expect_206 && nl->active_range_base > 0ULL &&
         (nl->active_http_code != 206 || !nl->active_has_content_range ||
          nl->active_cr_start != nl->active_range_base)) {
+        if (nl->active_http_code == 200) {
+            nl->active_range_unsupported = 1;
+        }
         nl->active_range_base = 0ULL;
         nl->active_seek_ms = 0U;
         if (nl->ring) {
@@ -1025,6 +1033,17 @@ static size_t stream_write_cb(char *ptr, size_t size, size_t nmemb, void *userda
         return 0;
     }
 
+    size_t skip_prefix = 0U;
+    if (nl->active_skip_remaining > 0ULL) {
+        if ((uint64_t)total <= nl->active_skip_remaining) {
+            nl->active_skip_remaining -= (uint64_t)total;
+            return orig_total;
+        }
+        skip_prefix = (size_t)nl->active_skip_remaining;
+        ptr += skip_prefix;
+        total -= skip_prefix;
+    }
+
     if (!nl->active_sniff_done) {
         size_t saved_len = nl->active_sniff_len;
         size_t space = sizeof(nl->active_sniff_buf) - saved_len;
@@ -1041,7 +1060,8 @@ static size_t stream_write_cb(char *ptr, size_t size, size_t nmemb, void *userda
         }
         if (verdict == SNIFF_NEED_MORE) {
             nl->active_sniff_len = new_len;
-            return total;
+            nl->active_skip_remaining = 0ULL;
+            return orig_total;
         }
 
         size_t rem_len = total - copied;
@@ -1059,6 +1079,7 @@ static size_t stream_write_cb(char *ptr, size_t size, size_t nmemb, void *userda
             atomic_store(&nl->ring->curl_paused_waiting, 1);
             return CURL_WRITEFUNC_PAUSE;
         }
+        nl->active_skip_remaining = 0ULL;
         nl->active_sniff_done = 1;
         nl->active_sniff_len = 0;
         if (new_len > 0 && feed_bytes_to_ring(nl, nl->active_sniff_buf, new_len) != 0) {
@@ -1067,7 +1088,7 @@ static size_t stream_write_cb(char *ptr, size_t size, size_t nmemb, void *userda
         if (rem_len > 0 && feed_bytes_to_ring(nl, (const uint8_t *)ptr + copied, rem_len) != 0) {
             return 0;
         }
-        return total;
+        return orig_total;
     }
 
     uint32_t free_sp = stream_ring_free_space(nl->ring, nl->active_epoch);
@@ -1085,10 +1106,11 @@ static size_t stream_write_cb(char *ptr, size_t size, size_t nmemb, void *userda
         return CURL_WRITEFUNC_PAUSE;
     }
 
+    nl->active_skip_remaining = 0ULL;
     if (feed_bytes_to_ring(nl, (const uint8_t *)ptr, total) != 0) {
         return 0;
     }
-    return total;
+    return orig_total;
 }
 
 static void close_active_stream(bgm4_net_loader_t *nl) {
@@ -1124,6 +1146,8 @@ static void close_active_stream(bgm4_net_loader_t *nl) {
     nl->active_sniff_len = 0;
     nl->active_sniff_done = 0;
     nl->active_bytes_received = 0;
+    nl->active_skip_remaining = 0ULL;
+    nl->active_skip_initial = 0ULL;
     nl->active_seek_ms = 0;
     nl->active_range_base = 0;
     nl->active_expect_206 = 0;
@@ -1190,6 +1214,8 @@ static int open_local_stream(bgm4_net_loader_t *nl, const bgm4_track_t *track,
     nl->local_eof_reached = 0;
     nl->active_epoch = epoch;
     nl->active_seek_ms = seek_ms;
+    nl->active_range_unsupported = 0;
+    nl->active_stream_pushed = 0ULL;
     nl->active_track = *track;
     nl->active_has_track = 1;
     return 0;
@@ -1263,6 +1289,8 @@ static int open_http_stream(bgm4_net_loader_t *nl, const bgm4_track_t *track,
     nl->active_sniff_len = 0;
     nl->active_sniff_done = 0;
     nl->active_bytes_received = 0;
+    nl->active_skip_remaining = 0ULL;
+    nl->active_skip_initial = 0ULL;
 
     if (configure_common_curl_opts(eh, &nl->ca_blob, nl->active_url, nl->active_errbuf) != 0) {
         goto fail;
@@ -1298,7 +1326,8 @@ static int open_http_stream(bgm4_net_loader_t *nl, const bgm4_track_t *track,
 
     nl->active_range_base = 0;
     nl->active_expect_206 = 0;
-    if (nl->active_resume_offset > 0ULL && track->source != BGM4_SOURCE_ICY) {
+    if (nl->active_resume_offset > 0ULL && track->source != BGM4_SOURCE_ICY &&
+        !nl->active_range_unsupported) {
         char range[64];
         snprintf(range, sizeof(range), "%llu-",
                  (unsigned long long)nl->active_resume_offset);
@@ -1307,6 +1336,7 @@ static int open_http_stream(bgm4_net_loader_t *nl, const bgm4_track_t *track,
         nl->active_expect_206 = 1;
         nl->active_sniff_done = 1;
     } else if (seek_ms > 0 && track->source != BGM4_SOURCE_ICY &&
+               !nl->active_range_unsupported &&
                track->codec == BGM4_CODEC_MP3 &&
                track->duration_ms > 0 && track->size_bytes > 0) {
         double ratio = (double)seek_ms / (double)track->duration_ms;
@@ -1319,6 +1349,11 @@ static int open_http_stream(bgm4_net_loader_t *nl, const bgm4_track_t *track,
             nl->active_range_base = off;
             nl->active_expect_206 = 0;
         }
+    } else if (nl->active_range_unsupported && nl->active_stream_pushed > 0ULL &&
+               track->source != BGM4_SOURCE_ICY) {
+        nl->active_skip_remaining = nl->active_stream_pushed;
+        nl->active_skip_initial = nl->active_stream_pushed;
+        nl->active_sniff_done = 1;
     }
 
     CURLMcode mc = curl_multi_add_handle(nl->multi, eh);
@@ -1336,6 +1371,8 @@ fail: {
                  nl->active_errbuf[0] != '\0' ? nl->active_errbuf : "curl setup failed");
         curl_easy_cleanup(eh);
         close_active_stream(nl);
+        nl->active_range_unsupported = 0;
+        nl->active_stream_pushed = 0ULL;
         report_stream_error(nl, epoch, err_copy);
         return -EIO;
     }
@@ -1350,6 +1387,8 @@ static void start_stream_cmd(bgm4_net_loader_t *nl, const bgm4_track_t *track,
     nl->active_resume_offset = 0;
     nl->active_range_base = 0;
     nl->active_expect_206 = 0;
+    nl->active_range_unsupported = 0;
+    nl->active_stream_pushed = 0ULL;
     close_active_stream(nl);
     if (track->source == BGM4_SOURCE_LOCAL ||
         (track->cached && track->local_path[0] != '\0')) {
@@ -1381,6 +1420,8 @@ static void process_commands(bgm4_net_loader_t *nl) {
                 nl->active_resume_offset = 0;
                 nl->active_range_base = 0;
                 nl->active_expect_206 = 0;
+                nl->active_range_unsupported = 0;
+                nl->active_stream_pushed = 0ULL;
                 close_active_stream(nl);
             }
         } else if (cmd.type == BGM4_LOADER_CMD_LOAD_TRACK) {
@@ -1476,17 +1517,25 @@ static void maybe_resume_paused_curl(bgm4_net_loader_t *nl) {
         thresh = (uint32_t)CURL_MAX_WRITE_SIZE;
     }
     if ((size_t)free_sp >= thresh && (size_t)free_sp >= nl->paused_need_bytes) {
+        size_t prev_need = nl->paused_need_bytes;
         nl->handle_paused = 0;
         nl->paused_need_bytes = 0;
         atomic_store(&nl->ring->curl_paused_waiting, 0);
-        if (nl->low_speed_disarmed) {
-            (void)curl_easy_setopt(nl->active_easy, CURLOPT_LOW_SPEED_LIMIT, 1024L);
-            (void)curl_easy_setopt(nl->active_easy, CURLOPT_LOW_SPEED_TIME, 15L);
-            nl->low_speed_disarmed = 0;
-        }
         CURLcode pc = curl_easy_pause(nl->active_easy, CURLPAUSE_CONT);
         if (pc != CURLE_OK) {
+            nl->handle_paused = 1;
+            nl->paused_need_bytes = prev_need;
+            atomic_store(&nl->ring->curl_paused_waiting, 1);
             bgm4_log(BGM4_LOG_WARN, "net_loader: curl_easy_pause resume failed (%d)", (int)pc);
+        } else if (nl->low_speed_disarmed && !nl->handle_paused) {
+            CURLcode ls_rc = curl_easy_setopt(nl->active_easy, CURLOPT_LOW_SPEED_LIMIT, 1024L);
+            CURLcode lt_rc = curl_easy_setopt(nl->active_easy, CURLOPT_LOW_SPEED_TIME, 15L);
+            if (ls_rc == CURLE_OK && lt_rc == CURLE_OK) {
+                nl->low_speed_disarmed = 0;
+            } else {
+                (void)curl_easy_setopt(nl->active_easy, CURLOPT_LOW_SPEED_LIMIT, 0L);
+                (void)curl_easy_setopt(nl->active_easy, CURLOPT_LOW_SPEED_TIME, 0L);
+            }
         }
     }
 }
@@ -1530,8 +1579,12 @@ static void drain_multi_messages(bgm4_net_loader_t *nl) {
         uint32_t seek_ms = nl->active_seek_ms;
         uint64_t range_base = nl->active_range_base;
         int expect_206 = nl->active_expect_206;
+        int range_unsupported = nl->active_range_unsupported;
         int has_cr = nl->active_has_content_range;
         uint64_t cr_start = nl->active_cr_start;
+        if (!expect_206 && range_base > 0ULL && http_code == 200) {
+            range_unsupported = 1;
+        }
         if (!cancelled && !rejected && expect_206 && res == CURLE_OK) {
             if (http_code != 206 && http_code < 300) {
                 rejected = 1;
@@ -1553,6 +1606,11 @@ static void drain_multi_messages(bgm4_net_loader_t *nl) {
             }
         }
         uint64_t bytes_received = nl->active_bytes_received;
+        uint64_t skip_initial = nl->active_skip_initial;
+        uint64_t skip_rem = nl->active_skip_remaining;
+        uint64_t skipped_now = (skip_initial >= skip_rem) ? (skip_initial - skip_rem) : 0ULL;
+        uint64_t prev_pushed = nl->active_stream_pushed;
+        uint64_t http_body_bytes = skipped_now + bytes_received;
 #ifdef CURLINFO_CONTENT_LENGTH_DOWNLOAD_T
         curl_off_t expected_len = -1;
         CURLcode cl_rc = curl_easy_getinfo(msg->easy_handle,
@@ -1562,13 +1620,13 @@ static void drain_multi_messages(bgm4_net_loader_t *nl) {
             nl->active_track.source != BGM4_SOURCE_ICY &&
             (http_code == 0 || (http_code >= 200 && http_code < 300)) &&
             cl_rc == CURLE_OK && expected_len > 0 &&
-            bytes_received < (uint64_t)expected_len) {
+            http_body_bytes < (uint64_t)expected_len) {
             if (nl->partial_eof_retries < BGM4_LOADER_MAX_RETRIES &&
-                bytes_received > 0ULL) {
+                http_body_bytes > 0ULL) {
                 nl->partial_eof_retries++;
                 bgm4_log(BGM4_LOG_WARN,
                          "net_loader: stream truncated (%llu/%llu bytes), retry %u/%u",
-                         (unsigned long long)bytes_received,
+                         (unsigned long long)http_body_bytes,
                          (unsigned long long)expected_len,
                          nl->partial_eof_retries, BGM4_LOADER_MAX_RETRIES);
                 res = CURLE_PARTIAL_FILE;
@@ -1587,6 +1645,8 @@ static void drain_multi_messages(bgm4_net_loader_t *nl) {
             nl->partial_eof_retries = 0;
             nl->reconnect_pending = 0;
             nl->active_resume_offset = 0;
+            nl->active_range_unsupported = 0;
+            nl->active_stream_pushed = 0ULL;
             continue;
         }
         if (expect_206 && http_code == 416) {
@@ -1594,12 +1654,16 @@ static void drain_multi_messages(bgm4_net_loader_t *nl) {
             nl->partial_eof_retries = 0;
             nl->reconnect_pending = 0;
             nl->active_resume_offset = 0;
+            nl->active_range_unsupported = 0;
+            nl->active_stream_pushed = 0ULL;
             stream_ring_set_eof(nl->ring, epoch);
         } else if (rejected) {
             nl->reconnect_attempts = 0;
             nl->partial_eof_retries = 0;
             nl->reconnect_pending = 0;
             nl->active_resume_offset = 0;
+            nl->active_range_unsupported = 0;
+            nl->active_stream_pushed = 0ULL;
             report_stream_error(nl, epoch,
                                 reject_reason[0] != '\0' ? reject_reason : "rejected stream payload");
         } else if (res == CURLE_OK && (http_code == 0 || (http_code >= 200 && http_code < 300))) {
@@ -1607,7 +1671,9 @@ static void drain_multi_messages(bgm4_net_loader_t *nl) {
             nl->partial_eof_retries = 0;
             nl->reconnect_pending = 0;
             nl->active_resume_offset = 0;
-            if (bytes_received == 0) {
+            nl->active_range_unsupported = 0;
+            nl->active_stream_pushed = 0ULL;
+            if (bytes_received == 0ULL && prev_pushed == 0ULL) {
                 report_stream_error(nl, epoch, "empty stream response");
             } else {
                 stream_ring_set_eof(nl->ring, epoch);
@@ -1617,6 +1683,8 @@ static void drain_multi_messages(bgm4_net_loader_t *nl) {
             nl->partial_eof_retries = 0;
             nl->reconnect_pending = 0;
             nl->active_resume_offset = 0;
+            nl->active_range_unsupported = 0;
+            nl->active_stream_pushed = 0ULL;
             char err_msg[64];
             snprintf(err_msg, sizeof(err_msg), "HTTP %ld", http_code);
             report_stream_error(nl, epoch, err_msg);
@@ -1629,11 +1697,18 @@ static void drain_multi_messages(bgm4_net_loader_t *nl) {
             nl->active_epoch = epoch;
             nl->active_has_track = 1;
             nl->active_seek_ms = seek_ms;
-            if (track.source != BGM4_SOURCE_ICY && (bytes_received > 0ULL || expect_206)) {
+            nl->active_range_unsupported = range_unsupported;
+            if (range_unsupported) {
+                nl->active_stream_pushed = prev_pushed + bytes_received;
+                nl->active_resume_offset = 0;
+            } else if (track.source != BGM4_SOURCE_ICY &&
+                       (bytes_received > 0ULL || expect_206)) {
                 uint64_t eff_base = (expect_206 || http_code == 206) ? range_base : 0ULL;
                 nl->active_resume_offset = eff_base + bytes_received;
+                nl->active_stream_pushed = 0ULL;
             } else {
                 nl->active_resume_offset = 0;
+                nl->active_stream_pushed = 0ULL;
             }
             nl->reconnect_at_ms = loader_clock_ms(CLOCK_MONOTONIC) + (uint64_t)delay_ms;
             nl->reconnect_pending = 1;
@@ -1647,6 +1722,8 @@ static void drain_multi_messages(bgm4_net_loader_t *nl) {
             nl->partial_eof_retries = 0;
             nl->reconnect_pending = 0;
             nl->active_resume_offset = 0;
+            nl->active_range_unsupported = 0;
+            nl->active_stream_pushed = 0ULL;
             report_stream_error(nl, epoch, curl_easy_strerror(res));
         }
     }
@@ -1687,6 +1764,8 @@ static void *net_loader_thread_main(void *arg) {
                 nl->partial_eof_retries = 0;
                 nl->reconnect_pending = 0;
                 nl->active_resume_offset = 0;
+                nl->active_range_unsupported = 0;
+                nl->active_stream_pushed = 0ULL;
                 close_active_stream(nl);
             } else if (loader_clock_ms(CLOCK_MONOTONIC) >= nl->reconnect_at_ms) {
                 bgm4_track_t track = nl->active_track;
@@ -1697,6 +1776,8 @@ static void *net_loader_thread_main(void *arg) {
                     nl->reconnect_attempts = 0;
                     nl->partial_eof_retries = 0;
                     nl->active_resume_offset = 0;
+                    nl->active_range_unsupported = 0;
+                    nl->active_stream_pushed = 0ULL;
                 }
             }
         }
@@ -1711,6 +1792,15 @@ static void *net_loader_thread_main(void *arg) {
                 (void)curl_easy_setopt(nl->active_easy, CURLOPT_LOW_SPEED_LIMIT, 0L);
                 (void)curl_easy_setopt(nl->active_easy, CURLOPT_LOW_SPEED_TIME, 0L);
                 nl->low_speed_disarmed = 1;
+            } else if (nl->active_easy && !nl->handle_paused && nl->low_speed_disarmed) {
+                CURLcode ls_rc = curl_easy_setopt(nl->active_easy, CURLOPT_LOW_SPEED_LIMIT, 1024L);
+                CURLcode lt_rc = curl_easy_setopt(nl->active_easy, CURLOPT_LOW_SPEED_TIME, 15L);
+                if (ls_rc == CURLE_OK && lt_rc == CURLE_OK) {
+                    nl->low_speed_disarmed = 0;
+                } else {
+                    (void)curl_easy_setopt(nl->active_easy, CURLOPT_LOW_SPEED_LIMIT, 0L);
+                    (void)curl_easy_setopt(nl->active_easy, CURLOPT_LOW_SPEED_TIME, 0L);
+                }
             }
             drain_multi_messages(nl);
         }

@@ -24,18 +24,25 @@ struct MockUiServer {
     pthread_t th{};
     std::atomic<int> phase{0};
     std::atomic<int> stop{0};
+    std::atomic<int> cfg_post_hits{0};
+    std::atomic<int> prev_hits{0};
+    std::atomic<int> next_hits{0};
 };
 
-static void send_http_json(int fd, const char *body) {
+static void send_http_json_code(int fd, int code, const char *reason, const char *body) {
     char hdr[256];
     size_t blen = std::strlen(body);
     int hlen = std::snprintf(hdr, sizeof(hdr),
-                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                             "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\n"
                              "Content-Length: %zu\r\nConnection: close\r\n\r\n",
-                             blen);
+                             code, reason, blen);
     ssize_t ignored = send(fd, hdr, static_cast<size_t>(hlen), 0);
     ignored = send(fd, body, blen, 0);
     (void)ignored;
+}
+
+static void send_http_json(int fd, const char *body) {
+    send_http_json_code(fd, 200, "OK", body);
 }
 
 static void *mock_ui_server_fn(void *arg) {
@@ -75,6 +82,31 @@ static void *mock_ui_server_fn(void *arg) {
                         "\"queue_rev\":3,\"tracks\":[{\"track_id\":\"t1\",\"title\":\"One\"},"
                         "{\"track_id\":\"t2\",\"title\":\"Two\"}]}");
                 }
+            } else if (std::strstr(buf, "POST /api/v1/config ") != nullptr) {
+                srv->cfg_post_hits.fetch_add(1);
+                if (ph == 2) {
+                    send_http_json_code(cfd, 400, "Bad Request",
+                                        "{\"schema_version\":1,\"ok\":false,\"error\":\"bad config\"}");
+                } else if (ph == 4) {
+                    close(cfd);
+                    continue;
+                } else {
+                    send_http_json(cfd, "{\"schema_version\":1,\"ok\":true}");
+                }
+            } else if (std::strstr(buf, "POST /api/v1/playback/prev ") != nullptr) {
+                srv->prev_hits.fetch_add(1);
+                if (ph == 5) {
+                    close(cfd);
+                    continue;
+                }
+                send_http_json(cfd, "{\"schema_version\":1,\"ok\":true}");
+            } else if (std::strstr(buf, "POST /api/v1/playback/next ") != nullptr) {
+                int h = srv->next_hits.fetch_add(1);
+                if (ph == 3 && h == 0) {
+                    close(cfd);
+                    continue;
+                }
+                send_http_json(cfd, "{\"schema_version\":1,\"ok\":true}");
             } else if (std::strstr(buf, "GET /api/v1/config ") != nullptr) {
                 send_http_json(cfd, "{\"schema_version\":1,\"ok\":true}");
             } else {
@@ -162,6 +194,88 @@ static void test_ui_rev_sync_regression() {
     assert(bgm4_ui_handle_input(ui.get(), &lin, nullptr, nullptr) == 1);
     assert(ui->config.pinned_count == 0);
 
+    /* Permanent config POST 4xx clears config_dirty with error toast; transient disconnect retries POST without loss */
+    ipc_client_destroy(cli);
+    srv.phase.store(2);
+    srv.cfg_post_hits.store(0);
+    srv.next_hits.store(0);
+    bgm4_ipc_client_t *cli2 = ipc_client_create("127.0.0.1", srv.port);
+    assert(cli2 != nullptr && ipc_client_start(cli2) == 0);
+    ui->active_view = BGM4_VIEW_LIBRARY;
+    ui->config_dirty = 0;
+    ui->config_dirty_gen = 0;
+    ui->config_posted_gen = 0;
+    ui->config_ack_base_rev = 0;
+    ui->config_wait_ticks = 0;
+    ui->status_toast[0] = '\0';
+    assert(bgm4_ui_handle_input(ui.get(), &lin, cli2, nullptr) == 1);
+    assert(ui->config_dirty == 1 && ui->config_posted_gen == ui->config_dirty_gen);
+    for (int i = 0; i < 80; i++) {
+        bgm4_ui_sync_from_clients(ui.get(), cli2, nullptr);
+        if (ui->config_dirty == 0 && ui->status_toast[0] != '\0' && ui->has_synced_config == 1) break;
+        struct timespec wts = { 0, 15000000L };
+        nanosleep(&wts, NULL);
+    }
+    assert(ui->config_dirty == 0);
+    assert(ui->config.pinned_count == 0);
+    assert(std::strcmp(ui->status_toast, "Config save failed (HTTP 400)") == 0);
+    assert(srv.cfg_post_hits.load() == 1);
+
+    /* Transient socket drop on first POST /api/v1/playback/next retains queued cmd and succeeds on retry */
+    srv.phase.store(3);
+    assert(ipc_client_post_action(cli2, BGM4_ROUTE_NEXT, "{}") == 0);
+    for (int i = 0; i < 120; i++) {
+        if (srv.next_hits.load() >= 2) break;
+        struct timespec wts = { 0, 15000000L };
+        nanosleep(&wts, NULL);
+    }
+    assert(srv.next_hits.load() >= 2);
+
+    /* Pending config POST prevents 60-tick duplicate enqueue storm while retrying */
+    srv.phase.store(4);
+    srv.cfg_post_hits.store(0);
+    ui->active_view = BGM4_VIEW_LIBRARY;
+    ui->config_dirty = 0;
+    ui->config_dirty_gen = 0;
+    ui->config_posted_gen = 0;
+    ui->config_ack_base_rev = 0;
+    ui->config_wait_ticks = 0;
+    ui->status_toast[0] = '\0';
+    assert(bgm4_ui_handle_input(ui.get(), &lin, cli2, nullptr) == 1);
+    uint64_t base_enq_rev = ipc_client_get_config_post_enq_rev(cli2);
+    assert(base_enq_rev > 0U);
+    for (int i = 0; i < 75; i++) {
+        bgm4_ui_sync_from_clients(ui.get(), cli2, nullptr);
+        struct timespec wts = { 0, 1000000L };
+        nanosleep(&wts, NULL);
+    }
+    assert(ipc_client_get_config_post_enq_rev(cli2) == base_enq_rev);
+    for (int i = 0; i < 200; i++) {
+        if (!ipc_client_has_pending_config_post(cli2)) break;
+        struct timespec wts = { 0, 20000000L };
+        nanosleep(&wts, NULL);
+    }
+    assert(!ipc_client_has_pending_config_post(cli2));
+
+    /* Persistent transport failure drops head command after CLI_CMD_MAX_RETRIES (3) and unblocks FIFO + sync */
+    srv.phase.store(5);
+    srv.prev_hits.store(0);
+    srv.next_hits.store(0);
+    assert(ipc_client_post_action(cli2, BGM4_ROUTE_PREV, "{}") == 0);
+    assert(ipc_client_post_action(cli2, BGM4_ROUTE_NEXT, "{}") == 0);
+    for (int i = 0; i < 250; i++) {
+        if (srv.next_hits.load() >= 1 && ipc_client_is_connected(cli2) == 1) break;
+        struct timespec wts = { 0, 20000000L };
+        nanosleep(&wts, NULL);
+    }
+    assert(srv.prev_hits.load() == 4);
+    assert(srv.next_hits.load() >= 1);
+    assert(ipc_client_is_connected(cli2) == 1);
+
+    ipc_client_stop(cli2);
+    ipc_client_destroy(cli2);
+    cli = nullptr;
+
     /* Failed offline_dl_enqueue does not show success toast */
     bgm4_offline_dl_t *dl = offline_dl_create(nullptr);
     assert(dl != nullptr);
@@ -177,7 +291,7 @@ static void test_ui_rev_sync_regression() {
     assert(std::strcmp(ui->status_toast, "Offline enqueue failed") == 0);
     offline_dl_destroy(dl);
 
-    ipc_client_destroy(cli);
+    if (cli) ipc_client_destroy(cli);
     srv.stop.store(1);
     shutdown(srv.listen_fd, SHUT_RDWR);
     close(srv.listen_fd);

@@ -30,6 +30,7 @@
 #endif
 
 #define CLI_CMD_RING_CAP   16U
+#define CLI_CMD_MAX_RETRIES 3U
 #define CLI_IO_TIMEOUT_MS  5000
 #define CLI_MAX_RESP_BYTES (BGM4_IPC_MAX_HEADER_BYTES + BGM4_IPC_MAX_BODY_BYTES + 1U)
 
@@ -37,6 +38,7 @@ typedef struct {
     char route[128];
     char *body;
     uint64_t config_post_seq;
+    uint8_t retries;
 } cli_cmd_t;
 
 struct bgm4_ipc_client {
@@ -63,6 +65,8 @@ struct bgm4_ipc_client {
     _Atomic uint64_t config_post_enq_rev;
     _Atomic uint64_t config_post_done_rev;
     _Atomic uint64_t config_post_ack_rev;
+    uint64_t config_post_err_seq;
+    int config_post_err_http;
     char last_boot_id[BGM4_MAX_STR_LEN];
     int force_queue_sync;
 
@@ -1047,17 +1051,61 @@ static int drain_commands(bgm4_ipc_client_t *cli) {
             return 0;
         }
         cmd = cli->cmds[cli->cmd_tail];
-        cli->cmds[cli->cmd_tail].body = NULL;
-        cli->cmds[cli->cmd_tail].route[0] = '\0';
-        cli->cmd_tail = (cli->cmd_tail + 1U) % CLI_CMD_RING_CAP;
-        cli->cmd_count--;
         pthread_mutex_unlock(&cli->mu);
 
         int status = 0;
         int rc = http_exchange_auth(cli, "POST", cmd.route, cmd.body ? cmd.body : "{}",
                                     cli->stop_pipe[0], &status, NULL, NULL);
-        if (rc == 0 && status >= 200 && status < 300 &&
-            strcmp(cmd.route, BGM4_ROUTE_CONFIG) == 0) {
+        if (rc != 0) {
+            if (rc == -ECANCELED) {
+                return rc;
+            }
+            /* Note: -EPROTO can result from a server-side close/truncated response; allow bounded retry. */
+            int permanent = (rc == -EINVAL || rc == -EFBIG);
+            pthread_mutex_lock(&cli->mu);
+            if (!permanent && cli->cmds[cli->cmd_tail].retries < CLI_CMD_MAX_RETRIES) {
+                cli->cmds[cli->cmd_tail].retries++;
+                pthread_mutex_unlock(&cli->mu);
+                atomic_store(&cli->connected, 0);
+                return rc;
+            }
+            if (permanent && strcmp(cmd.route, BGM4_ROUTE_CONFIG) == 0 &&
+                cmd.config_post_seq > 0U) {
+                cli->config_post_err_seq = cmd.config_post_seq;
+                cli->config_post_err_http = (rc == -EFBIG) ? 413 : 400;
+            }
+            cli->cmds[cli->cmd_tail].route[0] = '\0';
+            cli->cmds[cli->cmd_tail].body = NULL;
+            cli->cmds[cli->cmd_tail].config_post_seq = 0U;
+            cli->cmds[cli->cmd_tail].retries = 0U;
+            cli->cmd_tail = (cli->cmd_tail + 1U) % CLI_CMD_RING_CAP;
+            cli->cmd_count--;
+            pthread_mutex_unlock(&cli->mu);
+            free(cmd.body);
+            continue;
+        }
+
+        int is_config = (strcmp(cmd.route, BGM4_ROUTE_CONFIG) == 0);
+        pthread_mutex_lock(&cli->mu);
+        if (is_config && cmd.config_post_seq > 0U) {
+            if (status >= 200 && status < 300) {
+                if (cli->config_post_err_seq <= cmd.config_post_seq) {
+                    cli->config_post_err_http = 0;
+                }
+            } else if (status >= 400 && status < 500) {
+                cli->config_post_err_seq = cmd.config_post_seq;
+                cli->config_post_err_http = status;
+            }
+        }
+        cli->cmds[cli->cmd_tail].route[0] = '\0';
+        cli->cmds[cli->cmd_tail].body = NULL;
+        cli->cmds[cli->cmd_tail].config_post_seq = 0U;
+        cli->cmds[cli->cmd_tail].retries = 0U;
+        cli->cmd_tail = (cli->cmd_tail + 1U) % CLI_CMD_RING_CAP;
+        cli->cmd_count--;
+        pthread_mutex_unlock(&cli->mu);
+
+        if (status >= 200 && status < 300 && is_config) {
             if (cmd.config_post_seq > 0U) {
                 atomic_store_explicit(&cli->config_post_done_rev, cmd.config_post_seq,
                                       memory_order_release);
@@ -1065,10 +1113,6 @@ static int drain_commands(bgm4_ipc_client_t *cli) {
             atomic_store(&cli->config_dirty, 1);
         }
         free(cmd.body);
-        if (rc != 0) {
-            atomic_store(&cli->connected, 0);
-            return rc;
-        }
     }
 }
 
@@ -1365,6 +1409,40 @@ uint64_t ipc_client_get_config_post_ack_rev(const bgm4_ipc_client_t *cli) {
     return atomic_load_explicit(&cli->config_post_ack_rev, memory_order_acquire);
 }
 
+int ipc_client_get_config_post_error(bgm4_ipc_client_t *cli, uint64_t min_seq,
+                                     int *out_http_status) {
+    if (!cli || min_seq == 0U) return 0;
+    int found = 0;
+    int status = 0;
+    pthread_mutex_lock(&cli->mu);
+    if (cli->config_post_err_seq >= min_seq &&
+        cli->config_post_err_http >= 400 &&
+        cli->config_post_err_http < 500) {
+        found = 1;
+        status = cli->config_post_err_http;
+    }
+    pthread_mutex_unlock(&cli->mu);
+    if (found && out_http_status) {
+        *out_http_status = status;
+    }
+    return found;
+}
+
+int ipc_client_has_pending_config_post(bgm4_ipc_client_t *cli) {
+    if (!cli) return 0;
+    int pending = 0;
+    pthread_mutex_lock(&cli->mu);
+    for (uint32_t i = 0U; i < cli->cmd_count; i++) {
+        uint32_t idx = (cli->cmd_tail + i) % CLI_CMD_RING_CAP;
+        if (cli->cmds[idx].config_post_seq > 0U) {
+            pending = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&cli->mu);
+    return pending;
+}
+
 static char *maybe_inject_expected_track_id(bgm4_ipc_client_t *cli, const char *route,
                                             const char *json_body) {
     if (strcmp(route, BGM4_ROUTE_SEEK) != 0) return NULL;
@@ -1430,6 +1508,7 @@ int ipc_client_post_action(bgm4_ipc_client_t *cli, const char *route, const char
     slot->config_post_seq = (strcmp(route, BGM4_ROUTE_CONFIG) == 0)
         ? (atomic_fetch_add_explicit(&cli->config_post_enq_rev, 1ULL, memory_order_acq_rel) + 1ULL)
         : 0ULL;
+    slot->retries = 0U;
     cli->cmd_head = (cli->cmd_head + 1U) % CLI_CMD_RING_CAP;
     cli->cmd_count++;
     pthread_mutex_unlock(&cli->mu);

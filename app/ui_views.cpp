@@ -268,10 +268,30 @@ static void sync_pending_config(bgm4_ui_state_t *ui, bgm4_ipc_client_t *cli) {
                 ui->dirty = 1;
             }
         } else {
-            ui->config_wait_ticks++;
-            if (ui->config_wait_ticks >= 60U) {
-                ui->config_posted_gen = 0U;
+            int err_http = 0;
+            if (ui->config_ack_base_rev > 0U &&
+                ipc_client_get_config_post_error(cli, ui->config_ack_base_rev, &err_http)) {
+                ui->config_dirty = 0;
                 ui->config_wait_ticks = 0U;
+                ui->config_posted_gen = ui->config_dirty_gen;
+                if (ipc_client_get_config(cli, &ui->config) == 0) {
+                    ui->synced_config_rev = ipc_client_get_config_rev(cli);
+                    ui->has_synced_config = 1;
+                } else {
+                    ui->has_synced_config = 0;
+                }
+                char msg[BGM4_MAX_STR_LEN];
+                snprintf(msg, sizeof(msg), "Config save failed (HTTP %d)", err_http);
+                set_toast(ui, msg);
+                ui->dirty = 1;
+            } else if (ipc_client_has_pending_config_post(cli)) {
+                ui->config_wait_ticks = 0U;
+            } else {
+                ui->config_wait_ticks++;
+                if (ui->config_wait_ticks >= 60U) {
+                    ui->config_posted_gen = 0U;
+                    ui->config_wait_ticks = 0U;
+                }
             }
         }
     }

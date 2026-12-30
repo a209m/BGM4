@@ -2025,6 +2025,10 @@ static void *ipc_browse_thread(void *arg) {
         copy_str(mode, sizeof(mode), srv->browse_mode);
         copy_str(query, sizeof(query), srv->browse_query);
         copy_str(playlist_id, sizeof(playlist_id), srv->browse_playlist_id);
+        ipc_free(srv->browse_tracks, srv->browse_tracks_used_flex);
+        srv->browse_tracks = NULL;
+        srv->browse_tracks_used_flex = 0;
+        srv->browse_count = 0;
         pthread_mutex_unlock(&srv->browse_mu);
 
         int tracks_used_flex = 0;

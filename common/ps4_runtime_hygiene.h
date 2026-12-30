@@ -13,7 +13,7 @@ extern "C" {
 #define BGM4_DEFAULT_THREAD_STACK    (128U * 1024U)
 #define BGM4_MIN_THREAD_STACK        (64U * 1024U)
 #define BGM4_COMPANION_HEAP_BUDGET   (10U * 1024U * 1024U)
-#define BGM4_TRACKED_EXT_BUDGET      (6U * 1024U * 1024U)
+#define BGM4_TRACKED_EXT_BUDGET      (4U * 1024U * 1024U)
 
 #ifdef __cplusplus
 #define BGM4_STATIC_ASSERT(cond, msg) static_assert((cond), msg)

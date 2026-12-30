@@ -1219,7 +1219,7 @@ int queue_state_flush_if_dirty(bgm4_queue_state_t *qs, int force) {
     json_sb_t sb;
     memset(&sb, 0, sizeof(sb));
     sb_state_json(&sb, &qs->state, qs->tracks, qs->count);
-    if (sb.overflow || sb.len == SIZE_MAX) {
+    if (sb.overflow || sb.len == SIZE_MAX || sb.len > BGM4_STATE_MAX_FILE_BYTES) {
         pthread_mutex_unlock(&qs->mu);
         pthread_mutex_unlock(&qs->flush_mu);
         pthread_mutex_unlock(&qs->export_mu);

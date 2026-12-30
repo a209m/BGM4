@@ -19,6 +19,16 @@
 #include <sys/random.h>
 #endif
 
+#ifdef __ORBIS__
+/* Verified against shadPS4 SystemService ABI; OpenOrbis SystemService.h declares untyped void fn(). */
+typedef struct {
+    int32_t event_type;
+    uint8_t param[8192];
+} bgm4_orbis_sys_event_t;
+#define BGM4_ORBIS_SYS_EVENT_ON_RESUME 0x10000000
+extern int32_t sceSystemServiceReceiveEvent(bgm4_orbis_sys_event_t *event);
+#endif
+
 struct bgm4_daemon_ctx {
     bgm4_daemon_opts_t opts;
     uint16_t ipc_port;
@@ -30,6 +40,7 @@ struct bgm4_daemon_ctx {
     int meta_mu_inited;
     uint64_t last_meta_rev;
     int resume_after_suspend;
+    bgm4_status_t suspend_prev_status;
     _Atomic int started;
     _Atomic int stop_timed_out;
     bgm4_queue_state_t *queue;
@@ -434,6 +445,8 @@ static int cmd_play_track_locked(bgm4_daemon_ctx_t *ctx, const bgm4_track_t *tra
         return -ECANCELED;
     }
 
+    ctx->resume_after_suspend = 0;
+    ctx->suspend_prev_status = BGM4_STATUS_STOPPED;
     uint32_t epoch = stream_ring_reset(&ctx->ring, (int)track->codec);
     queue_state_set_status(ctx->queue, BGM4_STATUS_BUFFERING, NULL);
     queue_state_set_position(ctx->queue, seek_ms, track->duration_ms);
@@ -470,6 +483,8 @@ static int cmd_play_track_locked(bgm4_daemon_ctx_t *ctx, const bgm4_track_t *tra
 
 static int cmd_stop_locked(bgm4_daemon_ctx_t *ctx, bgm4_playback_state_t *out_st,
                            int *out_need_push) {
+    ctx->resume_after_suspend = 0;
+    ctx->suspend_prev_status = BGM4_STATUS_STOPPED;
     uint32_t epoch = stream_ring_reset(&ctx->ring, BGM4_CODEC_UNKNOWN);
     bgm4_loader_cmd_t cmd;
     memset(&cmd, 0, sizeof(cmd));
@@ -553,6 +568,7 @@ int bgm4_daemon_cmd_pause(bgm4_daemon_ctx_t *ctx, int paused) {
     }
     if (paused) {
         ctx->resume_after_suspend = 0;
+        ctx->suspend_prev_status = BGM4_STATUS_STOPPED;
     }
     audio_engine_set_paused(ctx->audio, paused ? 1 : 0);
     queue_state_set_status(ctx->queue, paused ? BGM4_STATUS_PAUSED : BGM4_STATUS_PLAYING, NULL);
@@ -764,6 +780,34 @@ void bgm4_daemon_on_icy_title(bgm4_daemon_ctx_t *ctx, uint32_t epoch, const char
     }
 }
 
+int bgm4_daemon_on_playing(bgm4_daemon_ctx_t *ctx, uint32_t epoch) {
+    if (!ctx || epoch == 0U || atomic_load(&ctx->shutdown_requested)) {
+        return 0;
+    }
+    bgm4_playback_state_t st;
+    int need_push = 0;
+    int active_playing = 0;
+    pthread_mutex_lock(&ctx->cmd_mu);
+    if (!atomic_load(&ctx->shutdown_requested) && ctx->queue && ctx->ring_inited &&
+        atomic_load_explicit(&ctx->ring.epoch, memory_order_acquire) == epoch &&
+        (!ctx->audio || !audio_engine_is_paused(ctx->audio))) {
+        queue_state_get_snapshot(ctx->queue, &st);
+        if (st.status == BGM4_STATUS_BUFFERING) {
+            queue_state_set_status(ctx->queue, BGM4_STATUS_PLAYING, NULL);
+            queue_state_get_snapshot(ctx->queue, &st);
+            need_push = 1;
+            active_playing = 1;
+        } else if (st.status == BGM4_STATUS_PLAYING) {
+            active_playing = 1;
+        }
+    }
+    pthread_mutex_unlock(&ctx->cmd_mu);
+    if (need_push) {
+        push_metadata_snap(ctx, &st);
+    }
+    return active_playing;
+}
+
 void bgm4_daemon_on_suspend(bgm4_daemon_ctx_t *ctx) {
     if (!ctx) {
         return;
@@ -775,17 +819,22 @@ void bgm4_daemon_on_suspend(bgm4_daemon_ctx_t *ctx) {
         queue_state_get_snapshot(ctx->queue, &st);
         if (st.status == BGM4_STATUS_PLAYING || st.status == BGM4_STATUS_BUFFERING) {
             ctx->resume_after_suspend = 1;
+            ctx->suspend_prev_status = st.status;
             if (ctx->audio) {
                 audio_engine_set_paused(ctx->audio, 1);
             }
             queue_state_set_status(ctx->queue, BGM4_STATUS_PAUSED, NULL);
             queue_state_get_snapshot(ctx->queue, &st);
             need_push = 1;
+        } else if (ctx->resume_after_suspend && st.status == BGM4_STATUS_PAUSED) {
+            /* Double-suspend idempotency: preserve prior resume latch and status. */
         } else {
             ctx->resume_after_suspend = 0;
+            ctx->suspend_prev_status = BGM4_STATUS_STOPPED;
         }
     } else {
         ctx->resume_after_suspend = 0;
+        ctx->suspend_prev_status = BGM4_STATUS_STOPPED;
     }
     pthread_mutex_unlock(&ctx->cmd_mu);
     if (need_push) {
@@ -807,14 +856,18 @@ void bgm4_daemon_on_resume(bgm4_daemon_ctx_t *ctx) {
     int need_push = 0;
     pthread_mutex_lock(&ctx->cmd_mu);
     if (!atomic_load(&ctx->shutdown_requested) && ctx->resume_after_suspend) {
+        bgm4_status_t target = (ctx->suspend_prev_status == BGM4_STATUS_BUFFERING)
+                                   ? BGM4_STATUS_BUFFERING
+                                   : BGM4_STATUS_PLAYING;
         ctx->resume_after_suspend = 0;
+        ctx->suspend_prev_status = BGM4_STATUS_STOPPED;
         if (ctx->queue) {
             queue_state_get_snapshot(ctx->queue, &st);
             if (st.status == BGM4_STATUS_PAUSED && st.has_now_playing) {
                 if (ctx->audio) {
                     audio_engine_set_paused(ctx->audio, 0);
                 }
-                queue_state_set_status(ctx->queue, BGM4_STATUS_PLAYING, NULL);
+                queue_state_set_status(ctx->queue, target, NULL);
                 queue_state_get_snapshot(ctx->queue, &st);
                 need_push = 1;
             }
@@ -1005,6 +1058,21 @@ int main(void) {
              (unsigned)ipc_server_get_port(ctx->ipc));
 
     while (!bgm4_daemon_is_shutting_down(ctx) && !g_sig_terminate) {
+#ifdef __ORBIS__
+        /* [⏳ ACK] Verify ON_RESUME delivery in companion daemon on PS4 hardware;
+         * OrbisOS suspends via kernel (no ON_SUSPEND SystemServiceEvent), so net_loader
+         * clock-jump wake remains as belt-and-suspenders fallback. */
+        static bgm4_orbis_sys_event_t sev;
+        for (int ev_i = 0; ev_i < 16; ev_i++) {
+            memset(&sev, 0, sizeof(sev));
+            if (sceSystemServiceReceiveEvent(&sev) != 0) {
+                break;
+            }
+            if (sev.event_type == BGM4_ORBIS_SYS_EVENT_ON_RESUME) {
+                bgm4_daemon_on_resume(ctx);
+            }
+        }
+#endif
         bgm4_daemon_run_event_loop_once(ctx, 100);
     }
 

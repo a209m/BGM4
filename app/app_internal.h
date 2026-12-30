@@ -98,6 +98,9 @@ uint64_t ipc_client_get_library_rev(const bgm4_ipc_client_t *cli);
 uint64_t ipc_client_get_config_rev(const bgm4_ipc_client_t *cli);
 uint64_t ipc_client_get_config_post_enq_rev(const bgm4_ipc_client_t *cli);
 uint64_t ipc_client_get_config_post_ack_rev(const bgm4_ipc_client_t *cli);
+int ipc_client_get_config_post_error(bgm4_ipc_client_t *cli, uint64_t min_seq,
+                                     int *out_http_status);
+int ipc_client_has_pending_config_post(bgm4_ipc_client_t *cli);
 int ipc_client_post_action(bgm4_ipc_client_t *cli, const char *route, const char *json_body);
 int ipc_client_request_refresh_library(bgm4_ipc_client_t *cli);
 int ipc_client_sync_once(bgm4_ipc_client_t *cli);

@@ -165,6 +165,7 @@ int audio_engine_start(bgm4_audio_engine_t *ae);
 void audio_engine_request_stop(bgm4_audio_engine_t *ae);
 int audio_engine_join(bgm4_audio_engine_t *ae, uint32_t timeout_ms);
 void audio_engine_set_paused(bgm4_audio_engine_t *ae, int paused);
+int audio_engine_is_paused(const bgm4_audio_engine_t *ae);
 void audio_engine_set_volume(bgm4_audio_engine_t *ae, int volume);
 void audio_engine_on_track_begin(bgm4_audio_engine_t *ae, uint32_t epoch, bgm4_audio_codec_t codec,
                                  uint32_t seek_ms);
@@ -264,6 +265,7 @@ void bgm4_daemon_on_track_eof(bgm4_daemon_ctx_t *ctx, uint32_t epoch);
 void bgm4_daemon_on_track_error(bgm4_daemon_ctx_t *ctx, uint32_t epoch, const char *err_msg);
 void bgm4_daemon_on_icy_title(bgm4_daemon_ctx_t *ctx, uint32_t epoch, const char *title);
 void bgm4_daemon_on_position(bgm4_daemon_ctx_t *ctx, uint32_t epoch, uint32_t pos_ms);
+int bgm4_daemon_on_playing(bgm4_daemon_ctx_t *ctx, uint32_t epoch);
 void bgm4_daemon_notify_ring_space(bgm4_daemon_ctx_t *ctx);
 int bgm4_daemon_pcm_sink_write(bgm4_daemon_ctx_t *ctx, const int16_t *pcm, uint32_t frames);
 void bgm4_daemon_pcm_sink_close(bgm4_daemon_ctx_t *ctx);

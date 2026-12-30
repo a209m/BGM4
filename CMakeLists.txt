@@ -211,6 +211,7 @@ else()
     target_link_directories(eboot2 PRIVATE ${BGM4_PS4_LIBDIRS})
     target_link_libraries(eboot2 PRIVATE
         SceAudioOut
+        SceSystemService
         SceSysmodule
         SceRandom
         # SceCustomMusicCore loaded dynamically via sceKernelLoadStartModule/sceKernelDlsym

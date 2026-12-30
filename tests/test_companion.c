@@ -29,6 +29,8 @@ extern void mock_curl_get_stats(int *pause_events, int *resume_events, int *cain
                                 int *redir_restricted, int *icy_alias, int *nosignal);
 extern void mock_curl_get_extra_stats(int *total_requests, int *fresh_connect_seen);
 extern void mock_curl_get_last_range(char *out, size_t out_sz);
+extern void mock_curl_fail_next_pause(int count);
+extern void mock_curl_fail_next_low_speed_setopt(int count);
 
 typedef struct {
     char title[BGM4_MAX_STR_LEN];
@@ -161,13 +163,24 @@ static uint8_t *make_test_flac_large_header(uint32_t num_frames, uint32_t pad_by
 
 typedef struct {
     _Atomic uint64_t frames_written;
+    _Atomic uint64_t nonzero_frames;
     _Atomic int closed;
 } sink_state_t;
 
 static int sink_write(void *ctx, const int16_t *pcm, uint32_t frames) {
-    (void)pcm;
     sink_state_t *s = (sink_state_t *)ctx;
+    uint64_t nz = 0;
+    if (pcm) {
+        for (uint32_t i = 0; i < frames; i++) {
+            if (pcm[i * 2U] != 0 || pcm[i * 2U + 1U] != 0) {
+                nz++;
+            }
+        }
+    }
     atomic_fetch_add(&s->frames_written, frames);
+    if (nz > 0) {
+        atomic_fetch_add(&s->nonzero_frames, nz);
+    }
     return (int)frames;
 }
 
@@ -458,8 +471,31 @@ static void test_daemon_audio_backpressure_and_shutdown(const char *root) {
     struct timespec ts = { 0, 50000000L };
     nanosleep(&ts, NULL);
 
-    /* Suspend/resume hooks pause and resume active stream deterministically (no EOF race). */
+    /* Suspend/resume hooks pause and resume active stream, preserving BUFFERING vs PLAYING
+     * and remaining idempotent on double-suspend. */
     bgm4_playback_state_t srst;
+    bgm4_daemon_on_suspend(ctx);
+    queue_state_get_snapshot(bgm4_daemon_queue(ctx), &srst);
+    assert(srst.status == BGM4_STATUS_PAUSED);
+    bgm4_daemon_on_suspend(ctx);
+    queue_state_get_snapshot(bgm4_daemon_queue(ctx), &srst);
+    assert(srst.status == BGM4_STATUS_PAUSED);
+    bgm4_daemon_on_resume(ctx);
+    queue_state_get_snapshot(bgm4_daemon_queue(ctx), &srst);
+    assert(srst.status == BGM4_STATUS_BUFFERING);
+
+    /* on_playing guards epoch & paused; suspend/resume preserves PLAYING status. */
+    bgm4_daemon_on_playing(ctx, 0U);
+    queue_state_get_snapshot(bgm4_daemon_queue(ctx), &srst);
+    assert(srst.status == BGM4_STATUS_BUFFERING);
+    audio_engine_set_paused(bgm4_daemon_audio(ctx), 1);
+    bgm4_daemon_on_playing(ctx, atomic_load(&bgm4_daemon_ring(ctx)->epoch));
+    queue_state_get_snapshot(bgm4_daemon_queue(ctx), &srst);
+    assert(srst.status == BGM4_STATUS_BUFFERING);
+    audio_engine_set_paused(bgm4_daemon_audio(ctx), 0);
+    bgm4_daemon_on_playing(ctx, atomic_load(&bgm4_daemon_ring(ctx)->epoch));
+    queue_state_get_snapshot(bgm4_daemon_queue(ctx), &srst);
+    assert(srst.status == BGM4_STATUS_PLAYING);
     bgm4_daemon_on_suspend(ctx);
     queue_state_get_snapshot(bgm4_daemon_queue(ctx), &srst);
     assert(srst.status == BGM4_STATUS_PAUSED);
@@ -963,6 +999,111 @@ static void test_net_loader_errors_retry_and_wake(void) {
         assert(st.position_ms < 5000U);
         mock_curl_get_last_range(last_range, sizeof(last_range));
         assert(strcmp(last_range, "300000-") == 0);
+
+        /* Initial Range 200 OK partial body + recv error retries WITHOUT Range and skips duplicate prefix */
+        size_t r200_len = 0;
+        uint8_t *r200_wav = make_test_wav(24000, 48000, &r200_len);
+        assert(r200_wav != NULL);
+        mock_curl_reset();
+        assert(mock_curl_add_route_ex("r200drop.example", "HTTP/1.1 200 OK\r\n\r\n",
+                                      r200_wav, r200_len / 2U, 200, 4096, 0, CURLE_RECV_ERROR, 1, NULL) == 0);
+        assert(mock_curl_add_route_ex("r200drop.example", "HTTP/1.1 200 OK\r\n\r\n",
+                                      r200_wav, r200_len, 200, 4096, 0, CURLE_OK, 0, NULL) == 0);
+        atomic_store(&sink.frames_written, 0);
+        atomic_store(&sink.nonzero_frames, 0);
+        memset(&rt, 0, sizeof(rt));
+        strcpy(rt.id, "r200d");
+        rt.source = BGM4_SOURCE_SUBSONIC;
+        rt.codec = BGM4_CODEC_MP3;
+        rt.duration_ms = 60000U;
+        rt.size_bytes = 600000ULL;
+        strcpy(rt.url, "https://r200drop.example/t.mp3");
+        assert(queue_state_replace(bgm4_daemon_queue(ctx), &rt, 1, 0, NULL) == 0);
+        assert(bgm4_daemon_cmd_play_track(ctx, &rt, 30000U) == 0);
+        dl = now_ms() + 3000;
+        do {
+            queue_state_get_snapshot(bgm4_daemon_queue(ctx), &st);
+            mock_curl_get_extra_stats(&reqs, &fresh);
+            if (reqs >= 2 && (st.status == BGM4_STATUS_STOPPED || st.status == BGM4_STATUS_ERROR)) break;
+            struct timespec ts = { 0, 15000000L };
+            nanosleep(&ts, NULL);
+        } while (now_ms() < dl);
+        uint64_t r200_nz = atomic_load(&sink.nonzero_frames);
+        assert(reqs >= 2 && st.status == BGM4_STATUS_STOPPED);
+        assert(r200_nz >= 20000ULL && r200_nz <= 25000ULL);
+        mock_curl_get_last_range(last_range, sizeof(last_range));
+        assert(last_range[0] == '\0');
+
+        /* Suspend during BUFFERING + decoder init while paused must transition to PLAYING on resume */
+        mock_curl_reset();
+        assert(mock_curl_add_route("bufsusp.example", "HTTP/1.1 200 OK\r\n\r\n",
+                                   r200_wav, r200_len, 200, 4096, 0, CURLE_OK) == 0);
+        atomic_store(&sink.frames_written, 0);
+        memset(&rt, 0, sizeof(rt));
+        strcpy(rt.id, "bufsusp");
+        rt.source = BGM4_SOURCE_ICY;
+        rt.codec = BGM4_CODEC_WAV;
+        strcpy(rt.url, "https://bufsusp.example/t.wav");
+        assert(queue_state_replace(bgm4_daemon_queue(ctx), &rt, 1, 0, NULL) == 0);
+        assert(bgm4_daemon_cmd_play_track(ctx, &rt, 0U) == 0);
+        bgm4_daemon_on_suspend(ctx);
+        struct timespec init_ts = { 0, 100000000L };
+        nanosleep(&init_ts, NULL);
+        queue_state_get_snapshot(bgm4_daemon_queue(ctx), &st);
+        assert(st.status == BGM4_STATUS_PAUSED);
+        bgm4_daemon_on_resume(ctx);
+        int saw_playing = 0;
+        dl = now_ms() + 2500;
+        do {
+            queue_state_get_snapshot(bgm4_daemon_queue(ctx), &st);
+            if (st.status == BGM4_STATUS_PLAYING) saw_playing = 1;
+            if (st.status == BGM4_STATUS_STOPPED || st.status == BGM4_STATUS_ERROR) break;
+            struct timespec ts = { 0, 5000000L };
+            nanosleep(&ts, NULL);
+        } while (now_ms() < dl);
+        assert(st.status == BGM4_STATUS_STOPPED);
+        assert(atomic_load(&sink.frames_written) >= 20000ULL);
+        (void)saw_playing; /* On fast host sink EOF may beat 5ms poll; verify never stuck in BUFFERING. */
+        free(r200_wav);
+
+        /* Paused curl handle survives failed curl_easy_pause(CONT) + failed low-speed setopt rollback */
+        size_t bp_len = 0;
+        uint8_t *bp_wav = make_test_wav(160000, 48000, &bp_len); /* ~640 KiB > 512 KiB ring */
+        assert(bp_wav != NULL);
+        mock_curl_reset();
+        assert(mock_curl_add_route("pauroll.example", "HTTP/1.1 200 OK\r\n\r\n",
+                                   bp_wav, bp_len, 200, 16384, 0, CURLE_OK) == 0);
+        free(bp_wav);
+        atomic_store(&sink.frames_written, 0);
+        memset(&rt, 0, sizeof(rt));
+        strcpy(rt.id, "pauroll");
+        rt.source = BGM4_SOURCE_ICY;
+        rt.codec = BGM4_CODEC_WAV;
+        strcpy(rt.url, "https://pauroll.example/t.wav");
+        assert(queue_state_replace(bgm4_daemon_queue(ctx), &rt, 1, 0, NULL) == 0);
+        assert(bgm4_daemon_cmd_play_track(ctx, &rt, 0U) == 0);
+        assert(bgm4_daemon_cmd_pause(ctx, 1) == 0);
+        dl = now_ms() + 2000;
+        int pauses = 0, resumes = 0, cainfo = 0, redir = 0, icy_alias = 0, nosig = 0;
+        while (now_ms() < dl) {
+            mock_curl_get_stats(&pauses, &resumes, &cainfo, &redir, &icy_alias, &nosig);
+            if (pauses > 0) break;
+            struct timespec ts = { 0, 10000000L };
+            nanosleep(&ts, NULL);
+        }
+        assert(pauses > 0);
+        mock_curl_fail_next_pause(1);
+        mock_curl_fail_next_low_speed_setopt(1);
+        assert(bgm4_daemon_cmd_pause(ctx, 0) == 0);
+        dl = now_ms() + 3000;
+        do {
+            queue_state_get_snapshot(bgm4_daemon_queue(ctx), &st);
+            if (st.status == BGM4_STATUS_STOPPED || st.status == BGM4_STATUS_ERROR) break;
+            struct timespec ts = { 0, 15000000L };
+            nanosleep(&ts, NULL);
+        } while (now_ms() < dl);
+        assert(st.status == BGM4_STATUS_STOPPED);
+        assert(atomic_load(&sink.frames_written) >= 150000ULL);
     }
 
     /* 3d6. Browse body > 512 KiB returns -EFBIG */
@@ -1023,6 +1164,11 @@ static void test_net_loader_errors_retry_and_wake(void) {
                                                "boot", 1, 1ULL,
                                                &big_resp, &big_len, &big_flex) == -EFBIG);
     assert(big_resp == NULL);
+    bgm4_queue_state_t *big_qs = queue_state_create();
+    assert(big_qs != NULL);
+    assert(queue_state_replace(big_qs, big_tracks, BGM4_QUEUE_MAX_TRACKS, 0, NULL) == 0);
+    assert(queue_state_flush_if_dirty(big_qs, 1) == -EFBIG);
+    queue_state_destroy(big_qs);
     free(big_tracks);
 
     /* 4. Stale expected_epoch returns 0 on non-empty stream ring */

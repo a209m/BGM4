@@ -76,6 +76,7 @@ struct bgm4_audio_engine {
     int in_probe;
     int in_initial_seek;
     int probe_overflow;
+    int playing_notified;
 };
 
 static void *ae_zalloc(size_t size, int use_flex) {
@@ -875,6 +876,7 @@ static ma_result audio_engine_on_seek(ma_decoder *pDecoder, ma_int64 byteOffset,
 
 static void ae_close_decoder(bgm4_audio_engine_t *ae) {
     ae->in_initial_seek = 0;
+    ae->playing_notified = 0;
     if (ae->decoder_open) {
         ma_decoder_uninit(&ae->decoder);
         ae->decoder_open = 0;
@@ -929,6 +931,7 @@ static void ae_consume_pending_cmd(bgm4_audio_engine_t *ae) {
     ae->in_probe = 1;
     ae->in_initial_seek = 0;
     ae->probe_overflow = 0;
+    ae->playing_notified = 0;
     ae->state = AE_STATE_INIT_DECODER;
 }
 
@@ -1066,11 +1069,10 @@ static void ae_step_init_decoder(bgm4_audio_engine_t *ae) {
     /* Release buffered stream bytes after seeking (preserves [0, stream_pos) for dr_flac backward seek). */
     ae_advance_tail(ae, ae->stream_pos);
 
-    if (ae->ctx && !atomic_load_explicit(&ae->paused, memory_order_acquire)) {
-        bgm4_queue_state_t *qs = bgm4_daemon_queue(ae->ctx);
-        if (qs) {
-            queue_state_set_status(qs, BGM4_STATUS_PLAYING, NULL);
-        }
+    ae->playing_notified = 0;
+    if (ae->ctx && !atomic_load_explicit(&ae->paused, memory_order_acquire) &&
+        bgm4_daemon_on_playing(ae->ctx, ae->active_epoch)) {
+        ae->playing_notified = 1;
     }
     ae->state = AE_STATE_DECODING;
 }
@@ -1091,6 +1093,11 @@ static void ae_step_decode(bgm4_audio_engine_t *ae) {
         }
 #endif
         return;
+    }
+
+    if (!ae->playing_notified && ae->ctx && !ae_is_cancelled(ae) &&
+        bgm4_daemon_on_playing(ae->ctx, ae->active_epoch)) {
+        ae->playing_notified = 1;
     }
 
     uint32_t head = 0U, pf = 0U, tail = 0U;
@@ -1356,6 +1363,10 @@ void audio_engine_set_paused(bgm4_audio_engine_t *ae, int paused) {
     pthread_mutex_lock(&ae->cmd_mu);
     pthread_cond_broadcast(&ae->cmd_cv);
     pthread_mutex_unlock(&ae->cmd_mu);
+}
+
+int audio_engine_is_paused(const bgm4_audio_engine_t *ae) {
+    return ae ? atomic_load_explicit(&ae->paused, memory_order_acquire) : 0;
 }
 
 void audio_engine_set_volume(bgm4_audio_engine_t *ae, int volume) {
