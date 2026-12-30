@@ -554,10 +554,19 @@ static void test_flex_heap_1000_track_export(void) {
 
     assert(queue_state_flush_if_dirty(qs, 1) == 0);
 
+    bgm4_heap_stats_t hs_before;
+    bgm4_heap_stats(&hs_before);
     char *resp = NULL;
     size_t resp_len = 0;
     int used_flex = 0;
-    assert(queue_state_export_queue_http(qs, &resp, &resp_len, &used_flex) == 0);
+    assert(queue_state_export_queue_http(qs, 64U, &resp, &resp_len, &used_flex) == -ENOSPC);
+    assert(resp == NULL);
+    bgm4_heap_stats_t hs_after;
+    bgm4_heap_stats(&hs_after);
+    assert(hs_after.used_bytes == hs_before.used_bytes);
+    assert(hs_after.peak_bytes == hs_before.peak_bytes);
+    assert(hs_after.alloc_count == hs_before.alloc_count);
+    assert(queue_state_export_queue_http(qs, SIZE_MAX, &resp, &resp_len, &used_flex) == 0);
     assert(resp != NULL && resp_len > 0 && used_flex == 1);
     assert(strstr(resp, "HTTP/1.1 200 OK\r\n") == resp);
     assert(strstr(resp, "salt=") == NULL && strstr(resp, "api_key=") == NULL);
@@ -1160,8 +1169,14 @@ static void test_net_loader_errors_retry_and_wake(void) {
     char *big_resp = NULL;
     size_t big_len = 0;
     int big_flex = 0;
+    assert(bgm4_serialize_tracks_http_response(big_tracks, 1U, "boot", 1, 1ULL, 0U,
+                                               &big_resp, &big_len, &big_flex) == -ENOSPC);
+    assert(big_resp == NULL);
+    assert(bgm4_serialize_tracks_http_response(big_tracks, 1U, "boot", 1, 1ULL, 64U,
+                                               &big_resp, &big_len, &big_flex) == -ENOSPC);
+    assert(big_resp == NULL);
     assert(bgm4_serialize_tracks_http_response(big_tracks, BGM4_QUEUE_MAX_TRACKS,
-                                               "boot", 1, 1ULL,
+                                               "boot", 1, 1ULL, SIZE_MAX,
                                                &big_resp, &big_len, &big_flex) == -EFBIG);
     assert(big_resp == NULL);
     bgm4_queue_state_t *big_qs = queue_state_create();

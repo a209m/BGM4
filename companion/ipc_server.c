@@ -414,6 +414,14 @@ static void slot_reset_srv(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
 }
 
 
+static size_t ipc_remaining_budget(const bgm4_ipc_server_t *srv) {
+    if (!srv || srv->total_body_bytes >= BGM4_IPC_MAX_TOTAL_RESP_BYTES ||
+        srv->total_resp_bytes >= BGM4_IPC_MAX_TOTAL_RESP_BYTES - srv->total_body_bytes) {
+        return 0U;
+    }
+    return BGM4_IPC_MAX_TOTAL_RESP_BYTES - srv->total_body_bytes - srv->total_resp_bytes;
+}
+
 static int ipc_budget_allows(const bgm4_ipc_server_t *srv, size_t len) {
     if (!srv) {
         return 0;
@@ -592,18 +600,22 @@ static int send_tracks_response(bgm4_ipc_server_t *srv, ipc_client_slot_t *s,
                                 const bgm4_track_t *tracks,
                                 uint32_t count, int include_rev, uint64_t queue_rev,
                                 const char *server_boot_id) {
-    if (srv->total_body_bytes >= BGM4_IPC_MAX_TOTAL_RESP_BYTES ||
-        srv->total_resp_bytes >= BGM4_IPC_MAX_TOTAL_RESP_BYTES - srv->total_body_bytes) {
+    size_t rem_budget = ipc_remaining_budget(srv);
+    if (rem_budget == 0U) {
         return slot_send_error(srv, s, BGM4_HTTP_SERVICE_UNAVAILABLE, "response budget busy");
     }
     char *resp = NULL;
     size_t resp_len = 0;
     int used_flex = 0;
     int rc = bgm4_serialize_tracks_http_response(tracks, count, server_boot_id, include_rev,
-                                                 queue_rev, &resp, &resp_len, &used_flex);
+                                                 queue_rev, rem_budget,
+                                                 &resp, &resp_len, &used_flex);
     if (rc != 0 || !resp) {
         if (rc == -EFBIG) {
             return slot_send_error(srv, s, BGM4_HTTP_PAYLOAD_TOO_LARGE, "response too large");
+        }
+        if (rc == -ENOSPC) {
+            return slot_send_error(srv, s, BGM4_HTTP_SERVICE_UNAVAILABLE, "response budget busy");
         }
         return slot_send_error(srv, s, BGM4_HTTP_INTERNAL_ERROR, "oom");
     }
@@ -898,18 +910,22 @@ static void handle_get_queue(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
         slot_send_error(srv, s, BGM4_HTTP_SERVICE_UNAVAILABLE, "daemon unavailable");
         return;
     }
-    if (srv->total_body_bytes >= BGM4_IPC_MAX_TOTAL_RESP_BYTES ||
-        srv->total_resp_bytes >= BGM4_IPC_MAX_TOTAL_RESP_BYTES - srv->total_body_bytes) {
+    size_t rem_budget = ipc_remaining_budget(srv);
+    if (rem_budget == 0U) {
         slot_send_error(srv, s, BGM4_HTTP_SERVICE_UNAVAILABLE, "response budget busy");
         return;
     }
     char *resp = NULL;
     size_t resp_len = 0;
     int used_flex = 0;
-    int rc = queue_state_export_queue_http(qs, &resp, &resp_len, &used_flex);
+    int rc = queue_state_export_queue_http(qs, rem_budget, &resp, &resp_len, &used_flex);
     if (rc != 0 || !resp) {
         if (rc == -EFBIG) {
             slot_send_error(srv, s, BGM4_HTTP_PAYLOAD_TOO_LARGE, "response too large");
+            return;
+        }
+        if (rc == -ENOSPC) {
+            slot_send_error(srv, s, BGM4_HTTP_SERVICE_UNAVAILABLE, "response budget busy");
             return;
         }
         slot_send_error(srv, s, BGM4_HTTP_INTERNAL_ERROR,
@@ -2102,7 +2118,16 @@ static void drain_completed_browse(bgm4_ipc_server_t *srv, uint64_t now_ms) {
         ipc_client_slot_t *s = &srv->slots[slot_idx];
         if (s->fd >= 0 && s->state == SLOT_WAIT_BROWSE && s->browse_gen == gen) {
             if (rc == 0 && tracks) {
+                bgm4_queue_state_t *qs = srv->ctx ? bgm4_daemon_queue(srv->ctx) : NULL;
+                if (qs) {
+                    queue_state_bulk_lock(qs);
+                }
                 (void)send_tracks_response(srv, s, tracks, count, 0, 0, NULL);
+                ipc_free(tracks, tracks_used_flex);
+                tracks = NULL;
+                if (qs) {
+                    queue_state_bulk_unlock(qs);
+                }
             } else {
                 int code = (rc == -EINVAL) ? BGM4_HTTP_BAD_REQUEST :
                            (rc == -ENOTCONN || rc == -ECANCELED) ? BGM4_HTTP_SERVICE_UNAVAILABLE :

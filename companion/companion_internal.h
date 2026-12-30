@@ -123,10 +123,10 @@ int queue_state_scan_local(bgm4_queue_state_t *qs, bgm4_track_t *out, uint32_t m
                            uint32_t *out_count);
 int bgm4_serialize_tracks_http_response(const bgm4_track_t *tracks, uint32_t count,
                                         const char *server_boot_id, int include_rev,
-                                        uint64_t queue_rev,
+                                        uint64_t queue_rev, size_t max_resp_bytes,
                                         char **out_resp, size_t *out_len,
                                         int *out_used_flex);
-int queue_state_export_queue_http(bgm4_queue_state_t *qs,
+int queue_state_export_queue_http(bgm4_queue_state_t *qs, size_t max_resp_bytes,
                                   char **out_resp, size_t *out_len,
                                   int *out_used_flex);
 int queue_state_get_config(bgm4_queue_state_t *qs, bgm4_config_t *out, int include_password);

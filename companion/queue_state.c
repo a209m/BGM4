@@ -1774,7 +1774,7 @@ int queue_state_notify_cached(bgm4_queue_state_t *qs, const char *track_id,
 
 int bgm4_serialize_tracks_http_response(const bgm4_track_t *tracks, uint32_t count,
                                         const char *server_boot_id, int include_rev,
-                                        uint64_t queue_rev,
+                                        uint64_t queue_rev, size_t max_resp_bytes,
                                         char **out_resp, size_t *out_len,
                                         int *out_used_flex) {
     if (!out_resp || !out_len || (count > 0U && !tracks)) {
@@ -1809,6 +1809,9 @@ int bgm4_serialize_tracks_http_response(const bgm4_track_t *tracks, uint32_t cou
     }
     int used_flex = 0;
     size_t total = (size_t)hlen + body_len;
+    if (total > max_resp_bytes) {
+        return -ENOSPC;
+    }
     char *buf = (char *)qs_calloc(total + 1U, 1U, &used_flex);
     if (!buf) {
         return -ENOMEM;
@@ -1831,7 +1834,7 @@ int bgm4_serialize_tracks_http_response(const bgm4_track_t *tracks, uint32_t cou
     return 0;
 }
 
-int queue_state_export_queue_http(bgm4_queue_state_t *qs,
+int queue_state_export_queue_http(bgm4_queue_state_t *qs, size_t max_resp_bytes,
                                   char **out_resp, size_t *out_len,
                                   int *out_used_flex) {
     if (!qs || !out_resp || !out_len) {
@@ -1841,7 +1844,7 @@ int queue_state_export_queue_http(bgm4_queue_state_t *qs,
     pthread_mutex_lock(&qs->mu);
     int rc = bgm4_serialize_tracks_http_response(qs->tracks, qs->count,
                                                  qs->state.server_boot_id, 1,
-                                                 qs->state.queue_rev,
+                                                 qs->state.queue_rev, max_resp_bytes,
                                                  out_resp, out_len, out_used_flex);
     pthread_mutex_unlock(&qs->mu);
     pthread_mutex_unlock(&qs->export_mu);
