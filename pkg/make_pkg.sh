@@ -1,0 +1,187 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+EBOOT_ELF="${1:-${REPO_ROOT}/build-ps4/eboot.elf}"
+EBOOT2_ELF="${2:-${REPO_ROOT}/build-ps4/eboot2.elf}"
+OUT_DIR="${3:-${REPO_ROOT}/build-ps4/pkg}"
+SFO_JSON="${SCRIPT_DIR}/param.sfo.json"
+
+if [[ -z "${OO_PS4_TOOLCHAIN:-}" ]]; then
+    echo "ERROR: OO_PS4_TOOLCHAIN environment variable is not set." >&2
+    exit 1
+fi
+if [[ ! -d "${OO_PS4_TOOLCHAIN}" ]]; then
+    echo "ERROR: OO_PS4_TOOLCHAIN directory does not exist: ${OO_PS4_TOOLCHAIN}" >&2
+    exit 1
+fi
+
+find_tool() {
+    local name="$1"
+    if command -v "${name}" >/dev/null 2>&1; then
+        command -v "${name}"
+        return 0
+    fi
+    for dir in "${OO_PS4_TOOLCHAIN}/bin/linux" "${OO_PS4_TOOLCHAIN}/bin"; do
+        if [[ -x "${dir}/${name}" ]]; then
+            echo "${dir}/${name}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+CREATE_FSELF="$(find_tool create-fself || true)"
+if [[ -z "${CREATE_FSELF}" ]]; then
+    echo "ERROR: create-fself not found in PATH or \$OO_PS4_TOOLCHAIN/bin[/linux]." >&2
+    exit 1
+fi
+
+PKG_TOOL_KIND=""
+PKG_TOOL_BIN=""
+if PKG_TOOL_BIN="$(find_tool orbis-pub-cmd || true)" && [[ -n "${PKG_TOOL_BIN}" ]]; then
+    PKG_TOOL_KIND="orbis-pub-cmd"
+elif PKG_TOOL_BIN="$(find_tool PkgTool.Core || true)" && [[ -n "${PKG_TOOL_BIN}" ]]; then
+    PKG_TOOL_KIND="PkgTool.Core"
+else
+    echo "ERROR: Neither orbis-pub-cmd nor PkgTool.Core found in PATH or \$OO_PS4_TOOLCHAIN/bin[/linux]." >&2
+    exit 1
+fi
+
+for f in "${EBOOT_ELF}" "${EBOOT2_ELF}" "${SFO_JSON}"; do
+    if [[ ! -f "${f}" ]]; then
+        echo "ERROR: Required file missing: ${f}" >&2
+        exit 1
+    fi
+done
+
+STAGE_DIR="${OUT_DIR}/stage"
+WORK_DIR="${OUT_DIR}/work"
+GP4_PATH="${OUT_DIR}/bgm4.gp4"
+PKG_PATH="${OUT_DIR}/BGM4.pkg"
+
+rm -rf "${STAGE_DIR}" "${WORK_DIR}"
+mkdir -p "${STAGE_DIR}/sce_sys" "${WORK_DIR}"
+
+# Convert both companion (eboot2.elf) and UI app (eboot.elf) into signed FSELFs.
+"${CREATE_FSELF}" -in="${EBOOT_ELF}" -out="${WORK_DIR}/eboot.oelf" \
+    --eboot "${STAGE_DIR}/eboot.bin" --paid 0x3800000000000011
+"${CREATE_FSELF}" -in="${EBOOT2_ELF}" -out="${WORK_DIR}/eboot2.oelf" \
+    --eboot "${STAGE_DIR}/eboot2.bin" --paid 0x3800000000000011
+
+# Generate sce_sys/param.sfo deterministically from pkg/param.sfo.json.
+python3 - "${SFO_JSON}" "${STAGE_DIR}/sce_sys/param.sfo" <<'PY'
+import json
+import struct
+import sys
+
+json_path, out_path = sys.argv[1], sys.argv[2]
+with open(json_path, "r", encoding="utf-8") as fp:
+    data = json.load(fp)
+
+FIXED_MAX_LEN = {
+    "APP_VER": 8,
+    "CATEGORY": 4,
+    "CONTENT_ID": 48,
+    "TITLE": 128,
+    "TITLE_ID": 12,
+    "VERSION": 8,
+}
+
+def align4(n: int) -> int:
+    return (n + 3) & ~3
+
+items = sorted(data.items(), key=lambda kv: kv[0].encode("utf-8"))
+key_table = bytearray()
+data_table = bytearray()
+entries = []
+
+for key, value in items:
+    key_off = len(key_table)
+    key_table.extend(key.encode("utf-8") + b"\x00")
+
+    data_off = len(data_table)
+    if isinstance(value, bool):
+        raise SystemExit(f"Unsupported bool SFO value for {key}")
+    elif isinstance(value, int):
+        fmt = 0x0404
+        raw = struct.pack("<I", value & 0xFFFFFFFF)
+        data_len = 4
+        data_max = 4
+        data_table.extend(raw)
+    elif isinstance(value, str):
+        fmt = 0x0204
+        encoded = value.encode("utf-8") + b"\x00"
+        data_len = len(encoded)
+        data_max = max(FIXED_MAX_LEN.get(key, align4(data_len)), align4(data_len))
+        data_table.extend(encoded)
+        data_table.extend(b"\x00" * (data_max - data_len))
+    else:
+        raise SystemExit(f"Unsupported SFO type for {key}: {type(value)}")
+
+    entries.append((key_off, fmt, data_len, data_max, data_off))
+
+header_size = 20
+index_size = 16 * len(entries)
+key_table_start = header_size + index_size
+key_pad = align4(len(key_table)) - len(key_table)
+key_table.extend(b"\x00" * key_pad)
+data_table_start = key_table_start + len(key_table)
+
+with open(out_path, "wb") as out:
+    out.write(struct.pack("<4sIIII", b"\x00PSF", 0x00000101, key_table_start, data_table_start, len(entries)))
+    for entry in entries:
+        out.write(struct.pack("<HHIII", *entry))
+    out.write(key_table)
+    out.write(data_table)
+PY
+
+CONTENT_ID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["CONTENT_ID"])' "${SFO_JSON}")"
+TIMESTAMP="$(date -u '+%Y-%m-%d %H:%M:%S')"
+
+cat > "${GP4_PATH}" <<EOF
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<psproject fmt="gp4" version="1000">
+  <volume>
+    <volume_type>pkg_ps4_app</volume_type>
+    <volume_id>PS4VOLUME</volume_id>
+    <volume_ts>${TIMESTAMP}</volume_ts>
+    <package content_id="${CONTENT_ID}" passcode="00000000000000000000000000000000" storage_type="digital50" app_type="full"/>
+    <chunk_info chunk_count="1" scenario_count="1">
+      <chunks>
+        <chunk id="0" layer_no="0" label="Chunk #0"/>
+      </chunks>
+      <scenarios default_id="0">
+        <scenario id="0" type="sp" initial_chunk_count="1" label="Scenario #0">0</scenario>
+      </scenarios>
+    </chunk_info>
+  </volume>
+  <files img_no="0">
+    <file targ_path="eboot.bin" orig_path="${STAGE_DIR}/eboot.bin"/>
+    <file targ_path="eboot2.bin" orig_path="${STAGE_DIR}/eboot2.bin"/>
+    <file targ_path="sce_sys/param.sfo" orig_path="${STAGE_DIR}/sce_sys/param.sfo"/>
+  </files>
+  <rootdir>
+    <dir targ_name="sce_sys"/>
+  </rootdir>
+</psproject>
+EOF
+
+rm -f "${PKG_PATH}"
+if [[ "${PKG_TOOL_KIND}" == "orbis-pub-cmd" ]]; then
+    "${PKG_TOOL_BIN}" img_create "${GP4_PATH}" "${PKG_PATH}"
+else
+    "${PKG_TOOL_BIN}" pkg_build "${GP4_PATH}" "${OUT_DIR}"
+    if [[ ! -f "${PKG_PATH}" && -f "${OUT_DIR}/${CONTENT_ID}.pkg" ]]; then
+        mv "${OUT_DIR}/${CONTENT_ID}.pkg" "${PKG_PATH}"
+    fi
+fi
+
+if [[ ! -f "${PKG_PATH}" ]]; then
+    echo "ERROR: Expected package not generated at ${PKG_PATH}" >&2
+    exit 1
+fi
+
+echo "Built ${PKG_PATH}"

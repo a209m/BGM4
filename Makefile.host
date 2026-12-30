@@ -1,0 +1,139 @@
+BUILD_DIR := build-host
+CC ?= gcc
+CXX ?= g++
+
+INCLUDES := -I. -isystem third_party -Ithird_party/imgui \
+            -Ithird_party/sdl2/host_shim \
+            -Ithird_party/curl_mbedtls/host_shim
+
+DEFINES := -DBGM4_HOST_TEST
+WARN_FLAGS := -Wall -Wextra -Werror
+
+ASAN_FLAGS := -fsanitize=address,undefined -fno-omit-frame-pointer -g -O1
+TSAN_FLAGS := -fsanitize=thread -fno-omit-frame-pointer -g -O1
+LDFLAGS_SYS := -lpthread -lm
+
+COMMON_SRCS := \
+	common/paths.c \
+	common/atomic_file.c \
+	common/ps4_runtime_hygiene.c \
+	common/ucred_patch.c \
+	common/subsonic_auth.c
+
+COMPANION_SRCS := \
+	companion/main.c \
+	companion/music_core_bridge.c \
+	companion/audio_engine.c \
+	companion/net_loader.c \
+	companion/ipc_server.c \
+	companion/queue_state.c
+
+APP_NET_SRCS := \
+	app/ipc_client.c \
+	app/offline_downloader.c
+
+IMGUI_SRCS := \
+	third_party/imgui/imgui.cpp \
+	third_party/imgui/imgui_draw.cpp \
+	third_party/imgui/imgui_tables.cpp \
+	third_party/imgui/imgui_widgets.cpp
+
+CJSON_SRC := third_party/cJSON.c
+MOCK_CURL_SRC := tests/mock_curl.c
+
+TEST_COMMON_SRCS := tests/test_common.c $(COMMON_SRCS)
+TEST_COMPANION_SRCS := tests/test_companion.c $(COMPANION_SRCS) $(MOCK_CURL_SRC) $(COMMON_SRCS)
+TEST_IPC_E2E_SRCS := tests/test_ipc_e2e.c $(COMPANION_SRCS) $(APP_NET_SRCS) $(MOCK_CURL_SRC) $(COMMON_SRCS)
+TEST_UI_C_SRCS := $(APP_NET_SRCS) $(MOCK_CURL_SRC) $(COMMON_SRCS)
+TEST_UI_CXX_SRCS := tests/test_ui.cpp app/ui_views.cpp
+
+ASAN_OBJ := $(BUILD_DIR)/obj-asan
+TSAN_OBJ := $(BUILD_DIR)/obj-tsan
+
+to_obj = $(patsubst %.cpp,$(1)/%.o,$(patsubst %.c,$(1)/%.o,$(2)))
+
+ASAN_COMMON_OBJS := $(call to_obj,$(ASAN_OBJ),$(TEST_COMMON_SRCS) $(CJSON_SRC))
+ASAN_COMPANION_OBJS := $(call to_obj,$(ASAN_OBJ),$(TEST_COMPANION_SRCS) $(CJSON_SRC))
+ASAN_IPC_E2E_OBJS := $(call to_obj,$(ASAN_OBJ),$(TEST_IPC_E2E_SRCS) $(CJSON_SRC))
+ASAN_UI_OBJS := $(call to_obj,$(ASAN_OBJ),$(TEST_UI_C_SRCS) $(TEST_UI_CXX_SRCS) $(CJSON_SRC) $(IMGUI_SRCS))
+
+TSAN_COMPANION_OBJS := $(call to_obj,$(TSAN_OBJ),$(TEST_COMPANION_SRCS) $(CJSON_SRC))
+TSAN_IPC_E2E_OBJS := $(call to_obj,$(TSAN_OBJ),$(TEST_IPC_E2E_SRCS) $(CJSON_SRC))
+
+ASAN_BINS := \
+	$(BUILD_DIR)/test_common \
+	$(BUILD_DIR)/test_companion \
+	$(BUILD_DIR)/test_ipc_e2e \
+	$(BUILD_DIR)/test_ui
+
+TSAN_BINS := \
+	$(BUILD_DIR)/test_companion_tsan \
+	$(BUILD_DIR)/test_ipc_e2e_tsan
+
+.PHONY: all test tsan clean
+
+all: $(ASAN_BINS)
+
+test: $(ASAN_BINS)
+	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 $(BUILD_DIR)/test_common
+	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 $(BUILD_DIR)/test_companion
+	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 $(BUILD_DIR)/test_ipc_e2e
+	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 $(BUILD_DIR)/test_ui
+
+tsan: $(TSAN_BINS)
+	TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1 $(BUILD_DIR)/test_companion_tsan
+	TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1 $(BUILD_DIR)/test_ipc_e2e_tsan
+
+clean:
+	rm -rf $(BUILD_DIR)
+
+# --- ASan + UBSan compile rules (-w ONLY on third_party sources) ---
+$(ASAN_OBJ)/third_party/%.o: third_party/%.c
+	@mkdir -p $(dir $@)
+	$(CC) -std=c11 -w $(DEFINES) $(INCLUDES) $(ASAN_FLAGS) -c $< -o $@
+
+$(ASAN_OBJ)/third_party/%.o: third_party/%.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) -std=c++17 -w $(DEFINES) $(INCLUDES) $(ASAN_FLAGS) -c $< -o $@
+
+$(ASAN_OBJ)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) -std=c11 $(WARN_FLAGS) $(DEFINES) $(INCLUDES) $(ASAN_FLAGS) -c $< -o $@
+
+$(ASAN_OBJ)/%.o: %.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) -std=c++17 $(WARN_FLAGS) $(DEFINES) $(INCLUDES) $(ASAN_FLAGS) -c $< -o $@
+
+# --- TSan compile rules (-w ONLY on third_party sources) ---
+$(TSAN_OBJ)/third_party/%.o: third_party/%.c
+	@mkdir -p $(dir $@)
+	$(CC) -std=c11 -w $(DEFINES) $(INCLUDES) $(TSAN_FLAGS) -c $< -o $@
+
+$(TSAN_OBJ)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) -std=c11 $(WARN_FLAGS) $(DEFINES) $(INCLUDES) $(TSAN_FLAGS) -c $< -o $@
+
+# --- Link rules ---
+$(BUILD_DIR)/test_common: $(ASAN_COMMON_OBJS)
+	@mkdir -p $(dir $@)
+	$(CC) $(ASAN_FLAGS) $^ -o $@ $(LDFLAGS_SYS)
+
+$(BUILD_DIR)/test_companion: $(ASAN_COMPANION_OBJS)
+	@mkdir -p $(dir $@)
+	$(CC) $(ASAN_FLAGS) $^ -o $@ $(LDFLAGS_SYS)
+
+$(BUILD_DIR)/test_ipc_e2e: $(ASAN_IPC_E2E_OBJS)
+	@mkdir -p $(dir $@)
+	$(CC) $(ASAN_FLAGS) $^ -o $@ $(LDFLAGS_SYS)
+
+$(BUILD_DIR)/test_ui: $(ASAN_UI_OBJS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(ASAN_FLAGS) $^ -o $@ $(LDFLAGS_SYS)
+
+$(BUILD_DIR)/test_companion_tsan: $(TSAN_COMPANION_OBJS)
+	@mkdir -p $(dir $@)
+	$(CC) $(TSAN_FLAGS) $^ -o $@ $(LDFLAGS_SYS)
+
+$(BUILD_DIR)/test_ipc_e2e_tsan: $(TSAN_IPC_E2E_OBJS)
+	@mkdir -p $(dir $@)
+	$(CC) $(TSAN_FLAGS) $^ -o $@ $(LDFLAGS_SYS)

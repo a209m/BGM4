@@ -1,0 +1,55 @@
+# OpenOrbis PS4 toolchain file for BGM4.
+# Reads OO_PS4_TOOLCHAIN strictly from the environment (never -D).
+#
+# Thread-attr ABI note:
+#   OrbisOS pthread_attr_t, pthread_mutexattr_t, and pthread_condattr_t are
+#   8-byte opaque handles. common/ps4_runtime_hygiene.h enforces this via
+#   _Static_assert under __ORBIS__, and third_party/sdl2/build_ps4_sdl2.sh and
+#   third_party/curl_mbedtls/build_ps4_curl_mbedtls.sh run a prefix
+#   _Static_assert compile check before configuring external libraries.
+
+if(NOT DEFINED ENV{OO_PS4_TOOLCHAIN} OR "$ENV{OO_PS4_TOOLCHAIN}" STREQUAL "")
+    message(FATAL_ERROR
+        "OO_PS4_TOOLCHAIN environment variable is not set. "
+        "Export OO_PS4_TOOLCHAIN=/path/to/OpenOrbis/PS4Toolchain before invoking CMake.")
+endif()
+
+set(OO_PS4_TOOLCHAIN "$ENV{OO_PS4_TOOLCHAIN}")
+if(NOT EXISTS "${OO_PS4_TOOLCHAIN}")
+    message(FATAL_ERROR
+        "OO_PS4_TOOLCHAIN path does not exist: ${OO_PS4_TOOLCHAIN}")
+endif()
+
+set(CMAKE_SYSTEM_NAME FreeBSD)
+set(CMAKE_SYSTEM_PROCESSOR x86_64)
+set(CMAKE_CROSSCOMPILING TRUE)
+set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+
+find_program(BGM4_CLANG clang REQUIRED)
+find_program(BGM4_CLANGXX clang++ REQUIRED)
+find_program(BGM4_LLD ld.lld REQUIRED)
+
+set(CMAKE_C_COMPILER "${BGM4_CLANG}")
+set(CMAKE_CXX_COMPILER "${BGM4_CLANGXX}")
+set(CMAKE_LINKER "${BGM4_LLD}")
+
+set(BGM4_ORBIS_TARGET_FLAGS
+    "-target x86_64-pc-freebsd12-elf -march=btver2 -fPIC -funwind-tables -D__ORBIS__ -DBGM4_PS4=1 -isysroot ${OO_PS4_TOOLCHAIN} -isystem ${OO_PS4_TOOLCHAIN}/include")
+
+set(CMAKE_C_FLAGS_INIT "${BGM4_ORBIS_TARGET_FLAGS}")
+set(CMAKE_CXX_FLAGS_INIT "${BGM4_ORBIS_TARGET_FLAGS} -isystem ${OO_PS4_TOOLCHAIN}/include/c++/v1")
+
+set(BGM4_ORBIS_LINK_FLAGS
+    "-target x86_64-pc-freebsd12-elf -fuse-ld=lld -L${OO_PS4_TOOLCHAIN}/lib -Wl,--eh-frame-hdr -Wl,--gc-sections")
+if(EXISTS "${OO_PS4_TOOLCHAIN}/link.x")
+    string(APPEND BGM4_ORBIS_LINK_FLAGS " -T${OO_PS4_TOOLCHAIN}/link.x")
+endif()
+
+set(CMAKE_EXE_LINKER_FLAGS_INIT "${BGM4_ORBIS_LINK_FLAGS}")
+set(CMAKE_SHARED_LINKER_FLAGS_INIT "${BGM4_ORBIS_LINK_FLAGS}")
+
+set(CMAKE_FIND_ROOT_PATH "${OO_PS4_TOOLCHAIN}")
+set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
