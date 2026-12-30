@@ -54,6 +54,16 @@ const char *bgm4_path_log(void);
 const char *bgm4_path_usb0(void);
 const char *bgm4_path_usb1(void);
 
+int bgm4_path_get_root(char *out, size_t out_sz);
+int bgm4_path_get_cache(char *out, size_t out_sz);
+int bgm4_path_get_art(char *out, size_t out_sz);
+int bgm4_path_get_state(char *out, size_t out_sz);
+int bgm4_path_get_config(char *out, size_t out_sz);
+int bgm4_path_get_token(char *out, size_t out_sz);
+int bgm4_path_get_log(char *out, size_t out_sz);
+int bgm4_path_get_usb0(char *out, size_t out_sz);
+int bgm4_path_get_usb1(char *out, size_t out_sz);
+
 int bgm4_ensure_dirs(void);
 int bgm4_path_is_allowed(const char *path);
 int bgm4_sanitize_id(const char *in, char *out, size_t out_sz);

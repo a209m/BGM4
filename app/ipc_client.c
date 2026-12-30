@@ -11,6 +11,8 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <math.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
@@ -47,8 +49,15 @@ struct bgm4_ipc_client {
     _Atomic int config_dirty;
 
     int wake_pipe[2];
+    int stop_pipe[2];
     pthread_t thread;
     int thread_started;
+
+    _Atomic uint64_t queue_data_rev;
+    _Atomic uint64_t library_data_rev;
+    _Atomic uint64_t config_data_rev;
+    char last_boot_id[BGM4_MAX_STR_LEN];
+    int force_queue_sync;
 
     cli_cmd_t cmds[CLI_CMD_RING_CAP];
     uint32_t cmd_head;
@@ -95,20 +104,49 @@ static void json_copy_str(const cJSON *obj, const char *key, char *dst, size_t d
 static int json_get_bool(const cJSON *obj, const char *key, int def_val) {
     const cJSON *it = cJSON_GetObjectItemCaseSensitive(obj, key);
     if (cJSON_IsBool(it)) return cJSON_IsTrue(it) ? 1 : 0;
-    if (cJSON_IsNumber(it)) return it->valuedouble != 0.0 ? 1 : 0;
+    if (cJSON_IsNumber(it) && isfinite(it->valuedouble)) return it->valuedouble != 0.0 ? 1 : 0;
     return def_val;
 }
 
 static int json_get_int(const cJSON *obj, const char *key, int def_val) {
     const cJSON *it = cJSON_GetObjectItemCaseSensitive(obj, key);
-    if (cJSON_IsNumber(it)) return (int)it->valuedouble;
-    return def_val;
+    if (!cJSON_IsNumber(it)) return def_val;
+    double v = it->valuedouble;
+    if (!isfinite(v) || v < (double)INT_MIN || v > (double)INT_MAX) return def_val;
+    return (int)v;
 }
 
 static uint64_t json_get_u64(const cJSON *obj, const char *key, uint64_t def_val) {
     const cJSON *it = cJSON_GetObjectItemCaseSensitive(obj, key);
-    if (cJSON_IsNumber(it) && it->valuedouble >= 0.0) return (uint64_t)it->valuedouble;
-    return def_val;
+    if (!cJSON_IsNumber(it)) return def_val;
+    double v = it->valuedouble;
+    if (!isfinite(v) || v < 0.0 || v >= ldexp(1.0, 64)) return def_val;
+    return (uint64_t)v;
+}
+
+static int check_schema_version(const cJSON *root) {
+    const cJSON *sv = cJSON_GetObjectItemCaseSensitive(root, BGM4_JSON_SCHEMA_VERSION);
+    if (!cJSON_IsNumber(sv) || !isfinite(sv->valuedouble)) return -EPROTO;
+    if (sv->valuedouble != (double)BGM4_SCHEMA_VERSION) return -EPROTO;
+    return 0;
+}
+
+static int has_bad_hdr_chars(const char *s, int reject_space) {
+    if (!s) return 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; p++) {
+        if (*p < 0x20U || *p == 0x7fU || (reject_space && *p == ' ')) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void write_pipe_byte(int fd) {
+    if (fd >= 0) {
+        char b = 1;
+        ssize_t ignored = write(fd, &b, 1);
+        (void)ignored;
+    }
 }
 
 static int set_nonblock_cloexec(int fd) {
@@ -125,11 +163,7 @@ static int set_nonblock_cloexec(int fd) {
 }
 
 static void wake_worker(bgm4_ipc_client_t *cli) {
-    if (cli->wake_pipe[1] >= 0) {
-        char b = 1;
-        ssize_t ignored = write(cli->wake_pipe[1], &b, 1);
-        (void)ignored;
-    }
+    write_pipe_byte(cli->wake_pipe[1]);
 }
 
 static void drain_wake_pipe(int fd) {
@@ -178,8 +212,15 @@ static int remaining_ms(uint64_t deadline_ms) {
     return (diff > 60000ULL) ? 60000 : (int)diff;
 }
 
-static int poll_fd(int fd, short events, int wake_fd, uint64_t deadline_ms) {
+static int poll_fd(const bgm4_ipc_client_t *cli, int fd, short events, int wake_fd,
+                   uint64_t deadline_ms) {
+    if (cli && atomic_load_explicit(&cli->stop_requested, memory_order_acquire)) {
+        return -ECANCELED;
+    }
     for (;;) {
+        if (cli && atomic_load_explicit(&cli->stop_requested, memory_order_acquire)) {
+            return -ECANCELED;
+        }
         int timeout = remaining_ms(deadline_ms);
         if (timeout <= 0) return -ETIMEDOUT;
         struct pollfd pfds[2];
@@ -199,11 +240,230 @@ static int poll_fd(int fd, short events, int wake_fd, uint64_t deadline_ms) {
             return -errno;
         }
         if (rc == 0) return -ETIMEDOUT;
-        if (wake_fd >= 0 && (pfds[1].revents & POLLIN)) {
+        if (wake_fd >= 0 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
             return -ECANCELED;
         }
         return 0;
     }
+}
+
+static const char *find_crlf(const char *buf, size_t len) {
+    if (len < 2U) return NULL;
+    for (size_t i = 0; i + 1U < len; i++) {
+        if (buf[i] == '\r' && buf[i + 1U] == '\n') {
+            return buf + i;
+        }
+    }
+    return NULL;
+}
+
+static const char *find_crlf_crlf(const char *buf, size_t len) {
+    if (len < 4U) return NULL;
+    for (size_t i = 0; i + 3U < len; i++) {
+        if (buf[i] == '\r' && buf[i + 1U] == '\n' &&
+            buf[i + 2U] == '\r' && buf[i + 3U] == '\n') {
+            return buf + i;
+        }
+    }
+    return NULL;
+}
+
+static int parse_hex_digit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+static int decode_chunked_body(const char *raw, size_t raw_len, int keep_body,
+                               char **out_body, size_t *out_len) {
+    if (out_body) *out_body = NULL;
+    if (out_len) *out_len = 0;
+
+    char *out = NULL;
+    size_t cap = 0;
+    size_t total = 0;
+    size_t pos = 0;
+
+    for (;;) {
+        const char *crlf = find_crlf(raw + pos, raw_len - pos);
+        if (!crlf) {
+            free(out);
+            return -EPROTO;
+        }
+        size_t line_len = (size_t)(crlf - (raw + pos));
+        if (line_len == 0 || memchr(raw + pos, '\0', line_len) != NULL) {
+            free(out);
+            return -EPROTO;
+        }
+        uint64_t chunk_sz = 0;
+        size_t i = 0;
+        int saw_digit = 0;
+        while (i < line_len && raw[pos + i] != ';') {
+            int d = parse_hex_digit(raw[pos + i]);
+            if (d < 0) {
+                free(out);
+                return -EPROTO;
+            }
+            if (chunk_sz > (UINT64_MAX - (uint64_t)d) / 16ULL) {
+                free(out);
+                return -EPROTO;
+            }
+            chunk_sz = chunk_sz * 16ULL + (uint64_t)d;
+            saw_digit = 1;
+            i++;
+        }
+        if (!saw_digit) {
+            free(out);
+            return -EPROTO;
+        }
+        pos += line_len + 2U;
+
+        if (chunk_sz == 0) {
+            if (raw_len - pos == 2U && raw[pos] == '\r' && raw[pos + 1U] == '\n') {
+                pos += 2U;
+                break;
+            }
+            int done = 0;
+            while (pos < raw_len) {
+                const char *tcrlf = find_crlf(raw + pos, raw_len - pos);
+                if (!tcrlf) {
+                    free(out);
+                    return -EPROTO;
+                }
+                size_t tlen = (size_t)(tcrlf - (raw + pos));
+                if (memchr(raw + pos, '\0', tlen) != NULL) {
+                    free(out);
+                    return -EPROTO;
+                }
+                pos += tlen + 2U;
+                if (tlen == 0) {
+                    done = (pos == raw_len);
+                    break;
+                }
+            }
+            if (!done) {
+                free(out);
+                return -EPROTO;
+            }
+            break;
+        }
+
+        if (chunk_sz > BGM4_IPC_MAX_BODY_BYTES ||
+            (uint64_t)total > (uint64_t)BGM4_IPC_MAX_BODY_BYTES - chunk_sz) {
+            free(out);
+            return -EPROTO;
+        }
+        if (raw_len - pos < chunk_sz + 2U) {
+            free(out);
+            return -EPROTO;
+        }
+        if (raw[pos + chunk_sz] != '\r' || raw[pos + chunk_sz + 1U] != '\n') {
+            free(out);
+            return -EPROTO;
+        }
+        if (keep_body) {
+            size_t need = total + (size_t)chunk_sz + 1U;
+            if (need > cap) {
+                size_t new_cap = (cap == 0) ? 4096U : cap;
+                while (new_cap < need) {
+                    if (new_cap >= BGM4_IPC_MAX_BODY_BYTES + 1U) {
+                        new_cap = BGM4_IPC_MAX_BODY_BYTES + 1U;
+                        break;
+                    }
+                    new_cap *= 2U;
+                }
+                if (new_cap < need) {
+                    free(out);
+                    return -EPROTO;
+                }
+                char *tmp = (char *)realloc(out, new_cap);
+                if (!tmp) {
+                    free(out);
+                    return -ENOMEM;
+                }
+                out = tmp;
+                cap = new_cap;
+            }
+            memcpy(out + total, raw + pos, (size_t)chunk_sz);
+        }
+        total += (size_t)chunk_sz;
+        pos += (size_t)chunk_sz + 2U;
+    }
+
+    if (keep_body) {
+        if (!out) {
+            out = (char *)malloc(1U);
+            if (!out) return -ENOMEM;
+        }
+        out[total] = '\0';
+        *out_body = out;
+        if (out_len) *out_len = total;
+    }
+    return 0;
+}
+
+static int validate_response_headers(const char *hdr, size_t hdr_len,
+                                     int *out_has_cl, uint64_t *out_cl,
+                                     int *out_has_te, int *out_is_chunked) {
+    *out_has_cl = 0;
+    *out_cl = 0;
+    *out_has_te = 0;
+    *out_is_chunked = 0;
+
+    if (memchr(hdr, '\0', hdr_len) != NULL) return -EPROTO;
+    const char *first_eol = find_crlf(hdr, hdr_len);
+    if (!first_eol) return -EPROTO;
+
+    size_t pos = (size_t)(first_eol - hdr) + 2U;
+    while (pos < hdr_len) {
+        const char *eol = find_crlf(hdr + pos, hdr_len - pos);
+        if (!eol) return -EPROTO;
+        size_t line_len = (size_t)(eol - (hdr + pos));
+        if (line_len == 0) break;
+
+        const char *line = hdr + pos;
+        const char *colon = (const char *)memchr(line, ':', line_len);
+        if (!colon) return -EPROTO;
+        size_t name_len = (size_t)(colon - line);
+        const char *val = colon + 1U;
+        size_t vlen = line_len - name_len - 1U;
+        while (vlen > 0 && (*val == ' ' || *val == '\t')) {
+            val++;
+            vlen--;
+        }
+        while (vlen > 0 && (val[vlen - 1U] == ' ' || val[vlen - 1U] == '\t')) {
+            vlen--;
+        }
+
+        if (name_len == 14U && strncasecmp(line, "Content-Length", 14) == 0) {
+            if (vlen == 0) return -EPROTO;
+            uint64_t cl = 0;
+            for (size_t i = 0; i < vlen; i++) {
+                unsigned char c = (unsigned char)val[i];
+                if (c < '0' || c > '9') return -EPROTO;
+                uint64_t digit = (uint64_t)(c - '0');
+                if (cl > (UINT64_MAX - digit) / 10ULL) return -EPROTO;
+                cl = cl * 10ULL + digit;
+            }
+            if (*out_has_cl && cl != *out_cl) return -EPROTO;
+            *out_has_cl = 1;
+            *out_cl = cl;
+        } else if (name_len == 17U && strncasecmp(line, "Transfer-Encoding", 17) == 0) {
+            *out_has_te = 1;
+            if (vlen == 7U && strncasecmp(val, "chunked", 7) == 0) {
+                *out_is_chunked = 1;
+            } else {
+                return -EPROTO;
+            }
+        }
+
+        pos += line_len + 2U;
+    }
+
+    if (*out_has_te && *out_has_cl) return -EPROTO;
+    if (*out_has_te && !*out_is_chunked) return -EPROTO;
+    return 0;
 }
 
 static int http_exchange(bgm4_ipc_client_t *cli, const char *method, const char *route,
@@ -212,6 +472,12 @@ static int http_exchange(bgm4_ipc_client_t *cli, const char *method, const char 
     if (out_status) *out_status = 0;
     if (out_body) *out_body = NULL;
     if (out_len) *out_len = 0;
+    if (!cli || !method || !route || route[0] != '/') return -EINVAL;
+    if (atomic_load_explicit(&cli->stop_requested, memory_order_acquire)) return -ECANCELED;
+    if (has_bad_hdr_chars(method, 1) || has_bad_hdr_chars(route, 1) ||
+        has_bad_hdr_chars(cli->host, 1) || (token && has_bad_hdr_chars(token, 1))) {
+        return -EINVAL;
+    }
 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
@@ -225,6 +491,10 @@ static int http_exchange(bgm4_ipc_client_t *cli, const char *method, const char 
 
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -errno;
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
     if (set_nonblock_cloexec(fd) != 0) {
         int err = -errno;
         close(fd);
@@ -239,7 +509,7 @@ static int http_exchange(bgm4_ipc_client_t *cli, const char *method, const char 
             close(fd);
             return err;
         }
-        int prc = poll_fd(fd, POLLOUT, wake_fd, deadline);
+        int prc = poll_fd(cli, fd, POLLOUT, wake_fd, deadline);
         if (prc != 0) {
             close(fd);
             return prc;
@@ -303,11 +573,16 @@ static int http_exchange(bgm4_ipc_client_t *cli, const char *method, const char 
     size_t req_len = (size_t)hlen + (is_post ? blen : 0U);
     size_t sent = 0;
     while (sent < req_len) {
+        if (atomic_load_explicit(&cli->stop_requested, memory_order_acquire)) {
+            free(req);
+            close(fd);
+            return -ECANCELED;
+        }
         ssize_t w = send(fd, req + sent, req_len - sent, MSG_NOSIGNAL);
         if (w < 0) {
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                int prc = poll_fd(fd, POLLOUT, wake_fd, deadline);
+                int prc = poll_fd(cli, fd, POLLOUT, wake_fd, deadline);
                 if (prc != 0) {
                     free(req);
                     close(fd);
@@ -332,6 +607,11 @@ static int http_exchange(bgm4_ipc_client_t *cli, const char *method, const char 
         return -ENOMEM;
     }
     for (;;) {
+        if (atomic_load_explicit(&cli->stop_requested, memory_order_acquire)) {
+            free(resp);
+            close(fd);
+            return -ECANCELED;
+        }
         if (total + 1U >= cap) {
             if (cap >= CLI_MAX_RESP_BYTES) {
                 free(resp);
@@ -353,7 +633,7 @@ static int http_exchange(bgm4_ipc_client_t *cli, const char *method, const char 
         if (r < 0) {
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                int prc = poll_fd(fd, POLLIN, wake_fd, deadline);
+                int prc = poll_fd(cli, fd, POLLIN, wake_fd, deadline);
                 if (prc != 0) {
                     free(resp);
                     close(fd);
@@ -372,20 +652,54 @@ static int http_exchange(bgm4_ipc_client_t *cli, const char *method, const char 
     close(fd);
     resp[total] = '\0';
 
-    char *sep = strstr(resp, "\r\n\r\n");
+    const char *sep = find_crlf_crlf(resp, total);
     if (!sep) {
         free(resp);
         return -EPROTO;
     }
-    int status = 0;
-    if (sscanf(resp, "HTTP/%*d.%*d %d", &status) != 1 || status < 100) {
+    size_t hdr_text_len = (size_t)(sep - resp);
+    if (memchr(resp, '\0', hdr_text_len) != NULL) {
         free(resp);
         return -EPROTO;
     }
-    if (out_status) *out_status = status;
+    int status = 0;
+    if (sscanf(resp, "HTTP/%*d.%*d %d", &status) != 1 || status < 100 || status > 599) {
+        free(resp);
+        return -EPROTO;
+    }
 
-    size_t hdr_len = (size_t)(sep - resp) + 4U;
+    int has_cl = 0;
+    uint64_t content_length = 0;
+    int has_te = 0;
+    int is_chunked = 0;
+    int hrc = validate_response_headers(resp, hdr_text_len + 2U, &has_cl, &content_length,
+                                        &has_te, &is_chunked);
+    if (hrc != 0) {
+        free(resp);
+        return hrc;
+    }
+
+    size_t hdr_len = hdr_text_len + 4U;
     size_t rblen = total - hdr_len;
+    if (has_te && is_chunked) {
+        char *decoded = NULL;
+        size_t decoded_len = 0;
+        int crc2 = decode_chunked_body(resp + hdr_len, rblen, out_body != NULL,
+                                       out_body ? &decoded : NULL, &decoded_len);
+        free(resp);
+        if (crc2 != 0) {
+            return crc2;
+        }
+        if (out_status) *out_status = status;
+        if (out_body) *out_body = decoded;
+        if (out_len) *out_len = decoded_len;
+        return 0;
+    }
+
+    if (has_cl && (uint64_t)rblen != content_length) {
+        free(resp);
+        return -EPROTO;
+    }
     if (rblen > BGM4_IPC_MAX_BODY_BYTES) {
         free(resp);
         return -EFBIG;
@@ -401,6 +715,7 @@ static int http_exchange(bgm4_ipc_client_t *cli, const char *method, const char 
         *out_body = rb;
         if (out_len) *out_len = rblen;
     }
+    if (out_status) *out_status = status;
     free(resp);
     return 0;
 }
@@ -452,8 +767,14 @@ static int parse_state_json(const char *json, bgm4_playback_state_t *out) {
         cJSON_Delete(root);
         return -EPROTO;
     }
+    if (check_schema_version(root) != 0) {
+        cJSON_Delete(root);
+        return -EPROTO;
+    }
     memset(out, 0, sizeof(*out));
-    out->schema_version = (uint32_t)json_get_u64(root, BGM4_JSON_SCHEMA_VERSION, BGM4_SCHEMA_VERSION);
+    out->schema_version = (uint32_t)BGM4_SCHEMA_VERSION;
+    json_copy_str(root, BGM4_JSON_SERVER_BOOT_ID, out->server_boot_id,
+                  sizeof(out->server_boot_id));
     out->state_rev = json_get_u64(root, BGM4_JSON_STATE_REV, 0);
     out->queue_rev = json_get_u64(root, BGM4_JSON_QUEUE_REV, 0);
     out->status = (bgm4_status_t)json_get_int(root, BGM4_JSON_STATUS, BGM4_STATUS_STOPPED);
@@ -463,6 +784,7 @@ static int parse_state_json(const char *json, bgm4_playback_state_t *out) {
     out->current_index = json_get_int(root, BGM4_JSON_CURRENT_INDEX, -1);
     out->position_ms = (uint32_t)json_get_u64(root, BGM4_JSON_POSITION_MS, 0);
     out->duration_ms = (uint32_t)json_get_u64(root, BGM4_JSON_DURATION_MS, 0);
+    out->is_live = json_get_bool(root, BGM4_JSON_IS_LIVE, 0);
     out->queue_count = (uint32_t)json_get_u64(root, "queue_count", 0);
     json_copy_str(root, BGM4_JSON_ICY_TITLE, out->icy_title, sizeof(out->icy_title));
     json_copy_str(root, BGM4_JSON_LAST_ERROR, out->last_error, sizeof(out->last_error));
@@ -476,6 +798,7 @@ static int parse_state_json(const char *json, bgm4_playback_state_t *out) {
     out->music_core_ready = json_get_bool(root, BGM4_JSON_MUSIC_CORE_READY, 0);
     out->ram_used_bytes = json_get_u64(root, BGM4_JSON_RAM_USED_BYTES, 0);
     out->ram_peak_bytes = json_get_u64(root, BGM4_JSON_RAM_PEAK_BYTES, 0);
+    out->ram_committed_bytes = json_get_u64(root, BGM4_JSON_RAM_COMMITTED_BYTES, 0);
     cJSON_Delete(root);
     return 0;
 }
@@ -484,6 +807,10 @@ static int parse_tracks_json(const char *json, bgm4_track_t *out, uint32_t max_c
                              uint32_t *out_count, uint64_t *out_rev) {
     cJSON *root = cJSON_Parse(json);
     if (!root || !cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        return -EPROTO;
+    }
+    if (check_schema_version(root) != 0) {
         cJSON_Delete(root);
         return -EPROTO;
     }
@@ -509,6 +836,10 @@ static int parse_tracks_json(const char *json, bgm4_track_t *out, uint32_t max_c
 static int parse_config_json(const char *json, bgm4_config_t *out) {
     cJSON *root = cJSON_Parse(json);
     if (!root || !cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        return -EPROTO;
+    }
+    if (check_schema_version(root) != 0) {
         cJSON_Delete(root);
         return -EPROTO;
     }
@@ -560,6 +891,7 @@ static int parse_config_json(const char *json, bgm4_config_t *out) {
 }
 
 static int sync_internal(bgm4_ipc_client_t *cli, int wake_fd) {
+    if (atomic_load_explicit(&cli->stop_requested, memory_order_acquire)) return -ECANCELED;
     int status = 0;
     char *resp = NULL;
     size_t rlen = 0;
@@ -586,9 +918,21 @@ static int sync_internal(bgm4_ipc_client_t *cli, int wake_fd) {
 
     int need_queue = 0;
     int need_config = 0;
+    int force_resync = 0;
     pthread_mutex_lock(&cli->mu);
-    need_queue = (!cli->has_queue || cli->queue_rev != st->queue_rev);
-    need_config = (!cli->has_config || atomic_load(&cli->config_dirty));
+    if ((st->server_boot_id[0] != '\0' &&
+         strcmp(st->server_boot_id, cli->last_boot_id) != 0) ||
+        (cli->has_state && st->state_rev < cli->state.state_rev)) {
+        force_resync = 1;
+        cli->force_queue_sync = 1;
+        atomic_store(&cli->config_dirty, 1);
+        atomic_store(&cli->refresh_library_req, 1);
+    }
+    if (st->server_boot_id[0] != '\0') {
+        copy_str(cli->last_boot_id, sizeof(cli->last_boot_id), st->server_boot_id);
+    }
+    need_queue = (cli->force_queue_sync || !cli->has_queue || cli->queue_rev != st->queue_rev);
+    need_config = (force_resync || !cli->has_config || atomic_load(&cli->config_dirty));
     cli->state = *st;
     cli->has_state = 1;
     pthread_mutex_unlock(&cli->mu);
@@ -622,6 +966,8 @@ static int sync_internal(bgm4_ipc_client_t *cli, int wake_fd) {
         cli->queue_count = qcount;
         cli->queue_rev = qrev;
         cli->has_queue = 1;
+        cli->force_queue_sync = 0;
+        (void)atomic_fetch_add_explicit(&cli->queue_data_rev, 1ULL, memory_order_release);
         pthread_mutex_unlock(&cli->mu);
         free(tmp_q);
     }
@@ -636,6 +982,7 @@ static int sync_internal(bgm4_ipc_client_t *cli, int wake_fd) {
                 pthread_mutex_lock(&cli->mu);
                 *cli->config = *tmp_cfg;
                 cli->has_config = 1;
+                (void)atomic_fetch_add_explicit(&cli->config_data_rev, 1ULL, memory_order_release);
                 pthread_mutex_unlock(&cli->mu);
                 atomic_store(&cli->config_dirty, 0);
             }
@@ -660,6 +1007,7 @@ static int sync_internal(bgm4_ipc_client_t *cli, int wake_fd) {
                     }
                     cli->library_count = lcount;
                     cli->has_library = 1;
+                    (void)atomic_fetch_add_explicit(&cli->library_data_rev, 1ULL, memory_order_release);
                     pthread_mutex_unlock(&cli->mu);
                     atomic_store(&cli->refresh_library_req, 0);
                 }
@@ -674,8 +1022,9 @@ static int sync_internal(bgm4_ipc_client_t *cli, int wake_fd) {
 }
 
 static int drain_commands(bgm4_ipc_client_t *cli) {
+    if (atomic_load_explicit(&cli->stop_requested, memory_order_acquire)) return -ECANCELED;
     for (;;) {
-        if (atomic_load(&cli->stop_requested)) return -ECANCELED;
+        if (atomic_load_explicit(&cli->stop_requested, memory_order_acquire)) return -ECANCELED;
         cli_cmd_t cmd;
         memset(&cmd, 0, sizeof(cmd));
         pthread_mutex_lock(&cli->mu);
@@ -692,7 +1041,7 @@ static int drain_commands(bgm4_ipc_client_t *cli) {
 
         int status = 0;
         int rc = http_exchange_auth(cli, "POST", cmd.route, cmd.body ? cmd.body : "{}",
-                                    -1, &status, NULL, NULL);
+                                    cli->stop_pipe[0], &status, NULL, NULL);
         if (rc == 0 && status >= 200 && status < 300 &&
             strcmp(cmd.route, BGM4_ROUTE_CONFIG) == 0) {
             atomic_store(&cli->config_dirty, 1);
@@ -711,11 +1060,11 @@ static void *ipc_client_thread(void *arg) {
     char tok_tmp[BGM4_MAX_STR_LEN];
     reload_token(cli, tok_tmp);
 
-    while (!atomic_load(&cli->stop_requested)) {
-    /* Avoid wake_pipe cancelling in-flight HTTP calls on queued UI POSTs; pass -1 so only stop exits. */
-    int cmd_rc = drain_commands(cli);
-    int sync_rc = (cmd_rc == 0) ? sync_internal(cli, -1) : cmd_rc;
-        if (atomic_load(&cli->stop_requested)) break;
+    while (!atomic_load_explicit(&cli->stop_requested, memory_order_acquire)) {
+        /* wake_pipe only wakes idle poll() for queued UI POSTs; stop_pipe aborts in-flight HTTP. */
+        int cmd_rc = drain_commands(cli);
+        int sync_rc = (cmd_rc == 0) ? sync_internal(cli, cli->stop_pipe[0]) : cmd_rc;
+        if (atomic_load_explicit(&cli->stop_requested, memory_order_acquire)) break;
 
         int wait_ms = 250;
         if (sync_rc == 0) {
@@ -749,10 +1098,15 @@ bgm4_ipc_client_t *ipc_client_create(const char *host, uint16_t port) {
     cli->port = (port != 0) ? port : BGM4_IPC_PORT;
     cli->wake_pipe[0] = -1;
     cli->wake_pipe[1] = -1;
+    cli->stop_pipe[0] = -1;
+    cli->stop_pipe[1] = -1;
     atomic_store(&cli->connected, 0);
     atomic_store(&cli->stop_requested, 0);
     atomic_store(&cli->refresh_library_req, 0);
     atomic_store(&cli->config_dirty, 0);
+    atomic_store(&cli->queue_data_rev, 0);
+    atomic_store(&cli->library_data_rev, 0);
+    atomic_store(&cli->config_data_rev, 0);
     cli->state.current_index = -1;
 
     cli->queue = (bgm4_track_t *)calloc(BGM4_QUEUE_MAX_TRACKS, sizeof(bgm4_track_t));
@@ -780,12 +1134,33 @@ int ipc_client_start(bgm4_ipc_client_t *cli) {
         cli->wake_pipe[0] = cli->wake_pipe[1] = -1;
         return err;
     }
-    atomic_store(&cli->stop_requested, 0);
+    if (pipe(cli->stop_pipe) != 0) {
+        int err = -errno;
+        close(cli->wake_pipe[0]);
+        close(cli->wake_pipe[1]);
+        cli->wake_pipe[0] = cli->wake_pipe[1] = -1;
+        return err;
+    }
+    if (set_nonblock_cloexec(cli->stop_pipe[0]) != 0 ||
+        set_nonblock_cloexec(cli->stop_pipe[1]) != 0) {
+        int err = -errno;
+        close(cli->stop_pipe[0]);
+        close(cli->stop_pipe[1]);
+        close(cli->wake_pipe[0]);
+        close(cli->wake_pipe[1]);
+        cli->stop_pipe[0] = cli->stop_pipe[1] = -1;
+        cli->wake_pipe[0] = cli->wake_pipe[1] = -1;
+        return err;
+    }
+    atomic_store_explicit(&cli->stop_requested, 0, memory_order_release);
     int rc = bgm4_thread_spawn(&cli->thread, BGM4_DEFAULT_THREAD_STACK,
                                "bgm4_ipc_cli", ipc_client_thread, cli);
     if (rc != 0) {
+        close(cli->stop_pipe[0]);
+        close(cli->stop_pipe[1]);
         close(cli->wake_pipe[0]);
         close(cli->wake_pipe[1]);
+        cli->stop_pipe[0] = cli->stop_pipe[1] = -1;
         cli->wake_pipe[0] = cli->wake_pipe[1] = -1;
         return rc;
     }
@@ -795,10 +1170,19 @@ int ipc_client_start(bgm4_ipc_client_t *cli) {
 
 void ipc_client_stop(bgm4_ipc_client_t *cli) {
     if (!cli || !cli->thread_started) return;
-    atomic_store(&cli->stop_requested, 1);
-    wake_worker(cli);
+    atomic_store_explicit(&cli->stop_requested, 1, memory_order_release);
+    write_pipe_byte(cli->stop_pipe[1]);
+    write_pipe_byte(cli->wake_pipe[1]);
     (void)pthread_join(cli->thread, NULL);
     cli->thread_started = 0;
+    if (cli->stop_pipe[0] >= 0) {
+        close(cli->stop_pipe[0]);
+        cli->stop_pipe[0] = -1;
+    }
+    if (cli->stop_pipe[1] >= 0) {
+        close(cli->stop_pipe[1]);
+        cli->stop_pipe[1] = -1;
+    }
     if (cli->wake_pipe[0] >= 0) {
         close(cli->wake_pipe[0]);
         cli->wake_pipe[0] = -1;
@@ -882,14 +1266,73 @@ int ipc_client_get_config(bgm4_ipc_client_t *cli, bgm4_config_t *out) {
     return 0;
 }
 
+uint64_t ipc_client_get_queue_rev(const bgm4_ipc_client_t *cli) {
+    if (!cli) return 0;
+    return atomic_load_explicit(&cli->queue_data_rev, memory_order_acquire);
+}
+
+uint64_t ipc_client_get_library_rev(const bgm4_ipc_client_t *cli) {
+    if (!cli) return 0;
+    return atomic_load_explicit(&cli->library_data_rev, memory_order_acquire);
+}
+
+uint64_t ipc_client_get_config_rev(const bgm4_ipc_client_t *cli) {
+    if (!cli) return 0;
+    return atomic_load_explicit(&cli->config_data_rev, memory_order_acquire);
+}
+
+static char *maybe_inject_expected_track_id(bgm4_ipc_client_t *cli, const char *route,
+                                            const char *json_body) {
+    if (strcmp(route, BGM4_ROUTE_SEEK) != 0) return NULL;
+    char cur_id[BGM4_MAX_STR_LEN] = { 0 };
+    pthread_mutex_lock(&cli->mu);
+    if (cli->has_state && cli->state.has_now_playing &&
+        cli->state.now_playing.id[0] != '\0') {
+        copy_str(cur_id, sizeof(cur_id), cli->state.now_playing.id);
+    }
+    pthread_mutex_unlock(&cli->mu);
+    if (cur_id[0] == '\0') return NULL;
+
+    cJSON *root = cJSON_Parse(json_body ? json_body : "{}");
+    if (!root || !cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        return NULL;
+    }
+    if (cJSON_GetObjectItemCaseSensitive(root, BGM4_JSON_EXPECTED_TRACK_ID) != NULL) {
+        cJSON_Delete(root);
+        return NULL;
+    }
+    if (!cJSON_AddStringToObject(root, BGM4_JSON_EXPECTED_TRACK_ID, cur_id)) {
+        cJSON_Delete(root);
+        return NULL;
+    }
+    char *printed = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!printed) return NULL;
+    size_t len = strlen(printed);
+    char *dup = (char *)malloc(len + 1U);
+    if (dup) memcpy(dup, printed, len + 1U);
+    cJSON_free(printed);
+    return dup;
+}
+
 int ipc_client_post_action(bgm4_ipc_client_t *cli, const char *route, const char *json_body) {
-    if (!cli || !route || route[0] != '/') return -EINVAL;
+    if (!cli || !route || route[0] != '/' || has_bad_hdr_chars(route, 1)) return -EINVAL;
+    if (strnlen(route, sizeof(cli->cmds[0].route)) >= sizeof(cli->cmds[0].route)) return -EINVAL;
     const char *src = json_body ? json_body : "{}";
-    size_t blen = strlen(src);
-    if (blen > BGM4_IPC_MAX_BODY_BYTES) return -EFBIG;
-    char *copy = (char *)malloc(blen + 1U);
-    if (!copy) return -ENOMEM;
-    memcpy(copy, src, blen + 1U);
+    char *injected = maybe_inject_expected_track_id(cli, route, src);
+    const char *effective = injected ? injected : src;
+    size_t blen = strlen(effective);
+    if (blen > BGM4_IPC_MAX_BODY_BYTES) {
+        free(injected);
+        return -EFBIG;
+    }
+    char *copy = injected;
+    if (!copy) {
+        copy = (char *)malloc(blen + 1U);
+        if (!copy) return -ENOMEM;
+        memcpy(copy, effective, blen + 1U);
+    }
 
     pthread_mutex_lock(&cli->mu);
     if (cli->cmd_count >= CLI_CMD_RING_CAP) {
@@ -917,15 +1360,23 @@ int ipc_client_request_refresh_library(bgm4_ipc_client_t *cli) {
 
 int ipc_client_sync_once(bgm4_ipc_client_t *cli) {
     if (!cli) return -EINVAL;
-    return sync_internal(cli, -1);
+    return sync_internal(cli, cli->stop_pipe[0]);
 }
 
 int ipc_client_post_sync(bgm4_ipc_client_t *cli, const char *route, const char *json_body,
                          int *out_http_code) {
-    if (!cli || !route || route[0] != '/') return -EINVAL;
+    if (!cli || !route || route[0] != '/' || has_bad_hdr_chars(route, 1)) return -EINVAL;
+    const char *src = json_body ? json_body : "{}";
+    char *injected = maybe_inject_expected_track_id(cli, route, src);
+    const char *effective = injected ? injected : src;
+    if (strlen(effective) > BGM4_IPC_MAX_BODY_BYTES) {
+        free(injected);
+        return -EFBIG;
+    }
     int status = 0;
-    int rc = http_exchange_auth(cli, "POST", route, json_body ? json_body : "{}",
-                                -1, &status, NULL, NULL);
+    int rc = http_exchange_auth(cli, "POST", route, effective,
+                                cli->stop_pipe[0], &status, NULL, NULL);
+    free(injected);
     if (out_http_code) *out_http_code = status;
     if (rc != 0) return rc;
     if (status >= 200 && status < 300) {
@@ -934,6 +1385,8 @@ int ipc_client_post_sync(bgm4_ipc_client_t *cli, const char *route, const char *
         }
         return 0;
     }
+    if (status == BGM4_HTTP_CONFLICT) return -EAGAIN;
+    if (status == BGM4_HTTP_PAYLOAD_TOO_LARGE) return -EMSGSIZE;
     if (status == BGM4_HTTP_UNAUTHORIZED || status == BGM4_HTTP_FORBIDDEN) return -EACCES;
     if (status == BGM4_HTTP_BAD_REQUEST) return -EINVAL;
     return -EIO;

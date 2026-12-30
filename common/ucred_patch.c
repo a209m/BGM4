@@ -139,12 +139,11 @@ bgm4_ucred_result_t bgm4_ucred_apply(const bgm4_ucred_ops_t *ops, uint32_t *out_
     }
 
     const bgm4_fw_offsets_t *off = bgm4_ucred_lookup_fw(fw);
-#ifndef BGM4_ALLOW_UNVERIFIED_FW_OFFSETS
-    if (!off || !off->verified_hw) {
+    if (!off || off->prison0_rva == 0ULL || off->rootvnode_rva == 0ULL) {
         return BGM4_UCRED_ERR_UNSUPPORTED_FW;
     }
-#else
-    if (!off) {
+#ifndef BGM4_ALLOW_UNVERIFIED_FW_OFFSETS
+    if (!off->verified_hw) {
         return BGM4_UCRED_ERR_UNSUPPORTED_FW;
     }
 #endif

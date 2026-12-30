@@ -8,7 +8,7 @@ extern "C" {
 #endif
 
 #define BGM4_SCHEMA_VERSION       1
-#define BGM4_IPC_MAX_BODY_BYTES   (1024U * 1024U)
+#define BGM4_IPC_MAX_BODY_BYTES   (4U * 1024U * 1024U)
 #define BGM4_IPC_MAX_HEADER_BYTES 8192U
 #define BGM4_IPC_MAX_CLIENTS      8
 #define BGM4_IPC_READ_TIMEOUT_MS  5000
@@ -106,8 +106,12 @@ extern "C" {
 #define BGM4_JSON_LAST_ERROR       "last_error"
 #define BGM4_JSON_MODE             "mode"
 #define BGM4_JSON_QUERY            "query"
-#define BGM4_JSON_PLAYLIST_ID      "playlist_id"
-#define BGM4_JSON_NAME             "name"
+#define BGM4_JSON_PLAYLIST_ID         "playlist_id"
+#define BGM4_JSON_NAME                "name"
+#define BGM4_JSON_SERVER_BOOT_ID      "server_boot_id"
+#define BGM4_JSON_EXPECTED_TRACK_ID   "expected_track_id" /* Always a JSON string matching track.id. */
+#define BGM4_JSON_IS_LIVE             "is_live"
+#define BGM4_JSON_RAM_COMMITTED_BYTES "ram_committed_bytes"
 
 typedef enum {
     BGM4_SOURCE_LOCAL = 0,
@@ -173,6 +177,9 @@ typedef struct {
     int music_core_ready;
     uint64_t ram_used_bytes;
     uint64_t ram_peak_bytes;
+    char server_boot_id[BGM4_TOKEN_HEX_LEN + 1];
+    int is_live;
+    uint64_t ram_committed_bytes;
 } bgm4_playback_state_t;
 
 typedef struct {

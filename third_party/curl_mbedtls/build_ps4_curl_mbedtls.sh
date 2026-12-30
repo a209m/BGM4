@@ -18,8 +18,8 @@ CC="${CC:-clang}"
 AR="${AR:-llvm-ar}"
 RANLIB="${RANLIB:-llvm-ranlib}"
 
-ORBIS_CFLAGS="-target x86_64-pc-freebsd12-elf -march=btver2 -fPIC -funwind-tables -D__ORBIS__ -DBGM4_PS4=1 -O2 -isysroot ${OO_PS4_TOOLCHAIN} -isystem ${OO_PS4_TOOLCHAIN}/include"
-ORBIS_LDFLAGS="-target x86_64-pc-freebsd12-elf -fuse-ld=lld -L${OO_PS4_TOOLCHAIN}/lib"
+ORBIS_CFLAGS="-target x86_64-pc-freebsd12-elf -march=btver2 -fPIC -fno-plt -ffunction-sections -fdata-sections -funwind-tables -D__ORBIS__ -DBGM4_PS4=1 -O2 -isysroot ${OO_PS4_TOOLCHAIN} -isystem ${OO_PS4_TOOLCHAIN}/include"
+ORBIS_LDFLAGS="-target x86_64-pc-freebsd12-elf -fuse-ld=lld -L${OO_PS4_TOOLCHAIN}/lib -Wl,-z,max-page-size=0x4000 -Wl,-z,common-page-size=0x4000"
 
 # Prefix ABI check: Orbis pthread_*attr_t must be exactly 8 bytes.
 # shellcheck disable=SC2086
@@ -28,6 +28,7 @@ ORBIS_LDFLAGS="-target x86_64-pc-freebsd12-elf -fuse-ld=lld -L${OO_PS4_TOOLCHAIN
 _Static_assert(sizeof(pthread_attr_t) == 8, "Orbis pthread_attr_t must be 8 bytes");
 _Static_assert(sizeof(pthread_mutexattr_t) == 8, "Orbis pthread_mutexattr_t must be 8 bytes");
 _Static_assert(sizeof(pthread_condattr_t) == 8, "Orbis pthread_condattr_t must be 8 bytes");
+_Static_assert(sizeof(pthread_rwlockattr_t) == 8, "Orbis pthread_rwlockattr_t must be 8 bytes");
 EOF
 
 if [[ ! -f "${MBEDTLS_SRC_DIR}/CMakeLists.txt" ]]; then

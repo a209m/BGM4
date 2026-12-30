@@ -163,6 +163,19 @@ else()
             "or pass -DBGM4_HOST_TEST=ON for host unit tests.")
     endif()
 
+    foreach(_req_lib
+        "${CMAKE_SOURCE_DIR}/third_party/curl_mbedtls/install/lib/libcurl.a"
+        "${CMAKE_SOURCE_DIR}/third_party/curl_mbedtls/install/lib/libmbedtls.a"
+        "${CMAKE_SOURCE_DIR}/third_party/curl_mbedtls/install/lib/libmbedx509.a"
+        "${CMAKE_SOURCE_DIR}/third_party/curl_mbedtls/install/lib/libmbedcrypto.a"
+        "${CMAKE_SOURCE_DIR}/third_party/sdl2/install/lib/libSDL2.a"
+    )
+        if(NOT EXISTS "${_req_lib}")
+            message(FATAL_ERROR
+                "Required prebuilt PS4 static library missing: ${_req_lib}")
+        endif()
+    endforeach()
+
     set(BGM4_PS4_INCLUDES
         "${CMAKE_SOURCE_DIR}"
         "${CMAKE_SOURCE_DIR}/third_party/imgui"
@@ -225,6 +238,7 @@ else()
     target_link_libraries(eboot PRIVATE
         SDL2
         ScePad
+        SceUserService
         SceVideoOut
         SceSysmodule
         curl

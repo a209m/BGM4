@@ -9,6 +9,7 @@
 #include "cJSON.h"
 #include "cacert_bundle.h"
 
+#include <ctype.h>
 #include <curl/curl.h>
 #include <dirent.h>
 #include <errno.h>
@@ -23,8 +24,14 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#ifdef __ORBIS__
 #ifndef O_NOFOLLOW
-#define O_NOFOLLOW 0
+#define O_NOFOLLOW 0x0100
+#endif
+#else
+#ifndef O_NOFOLLOW
+#error "O_NOFOLLOW is required for safe cache file creation"
+#endif
 #endif
 
 #define DL_QUEUE_CAP 64U
@@ -38,7 +45,7 @@ struct bgm4_offline_dl {
     pthread_t thread;
     int thread_started;
     _Atomic int stop_requested;
-    _Atomic int cancel_current;
+    _Atomic uint64_t cancel_gen;
 
     bgm4_track_t *queue;
     uint32_t head;
@@ -53,7 +60,16 @@ typedef struct {
     int fd;
     int write_err;
     uint64_t bytes_written;
+    uint64_t cancel_gen;
+    char content_type[128];
+    int content_type_bad;
+    uint8_t sniff_buf[512];
+    size_t sniff_len;
+    int sniff_done;
+    char reject_reason[128];
 } dl_xfer_ctx_t;
+
+static _Atomic uint64_t g_part_seq = 0;
 
 static pthread_once_t g_curl_init_once = PTHREAD_ONCE_INIT;
 
@@ -148,6 +164,112 @@ int offline_dl_sweep_stale_parts(const char *cache_dir) {
     return removed;
 }
 
+static int is_bad_content_type(const char *raw) {
+    if (!raw) return 0;
+    while (*raw == ' ' || *raw == '\t') raw++;
+    if (*raw == '\0') return 0;
+    char mime[64];
+    size_t len = 0;
+    while (raw[len] != '\0' && raw[len] != ';' && raw[len] != ' ' &&
+           raw[len] != '\t' && raw[len] != '\r' && raw[len] != '\n') {
+        if (len + 1U >= sizeof(mime)) return 1;
+        mime[len] = (char)tolower((unsigned char)raw[len]);
+        len++;
+    }
+    mime[len] = '\0';
+    if (len == 0) return 0;
+    if (strncmp(mime, "text/", 5) == 0 ||
+        strcmp(mime, "application/xml") == 0 ||
+        strcmp(mime, "application/json") == 0 ||
+        strcmp(mime, "application/xhtml+xml") == 0) {
+        return 1;
+    }
+    if (strncmp(mime, "audio/", 6) == 0 ||
+        strcmp(mime, "application/octet-stream") == 0 ||
+        strcmp(mime, "application/ogg") == 0) {
+        return 0;
+    }
+    return 1;
+}
+
+static int ci_starts_with(const uint8_t *buf, size_t len, const char *prefix) {
+    size_t plen = strlen(prefix);
+    if (len < plen) return 0;
+    for (size_t i = 0; i < plen; i++) {
+        if (tolower(buf[i]) != tolower((unsigned char)prefix[i])) return 0;
+    }
+    return 1;
+}
+
+static int ci_contains(const uint8_t *hay, size_t hlen, const char *needle) {
+    size_t nlen = strlen(needle);
+    if (nlen == 0 || hlen < nlen) return 0;
+    for (size_t i = 0; i + nlen <= hlen; i++) {
+        size_t j = 0;
+        while (j < nlen && tolower(hay[i + j]) == tolower((unsigned char)needle[j])) {
+            j++;
+        }
+        if (j == nlen) return 1;
+    }
+    return 0;
+}
+
+static int is_bad_payload_prefix(const uint8_t *buf, size_t len) {
+    size_t start = 0;
+    if (len >= 3U && buf[0] == 0xEFU && buf[1] == 0xBBU && buf[2] == 0xBFU) {
+        start = 3U;
+    }
+    while (start < len && (buf[start] == ' ' || buf[start] == '\t' ||
+                           buf[start] == '\r' || buf[start] == '\n')) {
+        start++;
+    }
+    if (start >= len) return 0;
+    const uint8_t *p = buf + start;
+    size_t rem = len - start;
+    if (p[0] == '<') {
+        if (ci_starts_with(p, rem, "<subsonic-response") ||
+            ci_starts_with(p, rem, "<?xml") ||
+            ci_starts_with(p, rem, "<!doctype") ||
+            ci_starts_with(p, rem, "<html")) {
+            return 1;
+        }
+    } else if (p[0] == '{') {
+        if (ci_contains(p, rem, "subsonic-response") && ci_contains(p, rem, "failed")) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static size_t dl_header_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
+    dl_xfer_ctx_t *ctx = (dl_xfer_ctx_t *)userdata;
+    if (!ctx) return 0;
+    if (size != 0 && nmemb > SIZE_MAX / size) {
+        ctx->write_err = -EOVERFLOW;
+        return 0;
+    }
+    size_t total = size * nmemb;
+    if (total >= 5U && strncasecmp(ptr, "HTTP/", 5) == 0) {
+        ctx->content_type[0] = '\0';
+        ctx->content_type_bad = 0;
+        ctx->sniff_len = 0;
+        ctx->sniff_done = 0;
+    } else if (total >= 13U && strncasecmp(ptr, "Content-Type:", 13) == 0) {
+        size_t off = 13U;
+        while (off < total && (ptr[off] == ' ' || ptr[off] == '\t')) off++;
+        size_t vlen = total - off;
+        while (vlen > 0 && (ptr[off + vlen - 1U] == '\r' || ptr[off + vlen - 1U] == '\n' ||
+                            ptr[off + vlen - 1U] == ' ' || ptr[off + vlen - 1U] == '\t')) {
+            vlen--;
+        }
+        size_t cpy = (vlen < sizeof(ctx->content_type) - 1U) ? vlen : sizeof(ctx->content_type) - 1U;
+        if (cpy > 0) memcpy(ctx->content_type, ptr + off, cpy);
+        ctx->content_type[cpy] = '\0';
+        ctx->content_type_bad = is_bad_content_type(ctx->content_type);
+    }
+    return total;
+}
+
 static size_t dl_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
     dl_xfer_ctx_t *ctx = (dl_xfer_ctx_t *)userdata;
     if (!ctx || ctx->fd < 0) return 0;
@@ -156,10 +278,30 @@ static size_t dl_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) 
         return 0;
     }
     size_t total = size * nmemb;
+    if (ctx->content_type_bad) {
+        ctx->write_err = -EPROTO;
+        copy_str(ctx->reject_reason, sizeof(ctx->reject_reason), "non-audio content-type");
+        return 0;
+    }
     if (total > BGM4_OFFLINE_MAX_FILE_BYTES ||
         ctx->bytes_written > BGM4_OFFLINE_MAX_FILE_BYTES - total) {
         ctx->write_err = -EFBIG;
         return 0;
+    }
+    if (!ctx->sniff_done && total > 0) {
+        size_t space = sizeof(ctx->sniff_buf) - ctx->sniff_len;
+        size_t take = (total < space) ? total : space;
+        memcpy(ctx->sniff_buf + ctx->sniff_len, ptr, take);
+        ctx->sniff_len += take;
+        if (is_bad_payload_prefix(ctx->sniff_buf, ctx->sniff_len)) {
+            ctx->write_err = -EPROTO;
+            copy_str(ctx->reject_reason, sizeof(ctx->reject_reason),
+                     "server returned error payload");
+            return 0;
+        }
+        if (ctx->sniff_len == sizeof(ctx->sniff_buf)) {
+            ctx->sniff_done = 1;
+        }
     }
     size_t written = 0;
     while (written < total) {
@@ -167,6 +309,10 @@ static size_t dl_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) 
         if (w < 0) {
             if (errno == EINTR) continue;
             ctx->write_err = -errno;
+            return 0;
+        }
+        if (w == 0) {
+            ctx->write_err = -EIO;
             return 0;
         }
         written += (size_t)w;
@@ -191,7 +337,8 @@ static int dl_xfer_cb(void *clientp, int64_t dltotal, int64_t dlnow,
         ctx->dl->snap.bytes_done = (uint64_t)dlnow;
     }
     pthread_mutex_unlock(&ctx->dl->mu);
-    if (atomic_load(&ctx->dl->cancel_current) || atomic_load(&ctx->dl->stop_requested)) {
+    if (atomic_load_explicit(&ctx->dl->cancel_gen, memory_order_acquire) != ctx->cancel_gen ||
+        atomic_load_explicit(&ctx->dl->stop_requested, memory_order_acquire)) {
         return 1;
     }
     return 0;
@@ -199,7 +346,7 @@ static int dl_xfer_cb(void *clientp, int64_t dltotal, int64_t dlnow,
 
 static void notify_companion_cached(bgm4_offline_dl_t *dl, const bgm4_track_t *track,
                                     const char *local_path, uint64_t size_bytes) {
-    if (!dl->cli) return;
+    if (!dl->cli || atomic_load_explicit(&dl->stop_requested, memory_order_acquire)) return;
     cJSON *obj = cJSON_CreateObject();
     if (!obj) return;
     cJSON_AddStringToObject(obj, BGM4_JSON_TRACK_ID, track->id);
@@ -283,6 +430,10 @@ int offline_dl_download_one_sync(bgm4_offline_dl_t *dl, const bgm4_track_t *trac
                                  char *out_local_path, size_t out_sz) {
     if (!dl || !track) return -EINVAL;
     if (out_local_path && out_sz > 0) out_local_path[0] = '\0';
+    if (atomic_load_explicit(&dl->stop_requested, memory_order_acquire)) {
+        record_dl_failure(dl, BGM4_DL_CANCELLED, "stopped");
+        return -ECANCELED;
+    }
     char dl_url[BGM4_MAX_URL_LEN];
     if (resolve_download_url(track, dl_url) != 0) {
         bgm4_secure_zero(dl_url, sizeof(dl_url));
@@ -302,8 +453,11 @@ int offline_dl_download_one_sync(bgm4_offline_dl_t *dl, const bgm4_track_t *trac
     const char *ext = pick_ext(track);
     char final_path[BGM4_MAX_PATH_LEN];
     char part_path[BGM4_MAX_PATH_LEN];
+    unsigned long long part_seq = (unsigned long long)atomic_fetch_add_explicit(
+        &g_part_seq, 1ULL, memory_order_relaxed);
     int fn = snprintf(final_path, sizeof(final_path), "%s/%s.%s", cache_dir, safe_id, ext);
-    int pn = snprintf(part_path, sizeof(part_path), "%s/%s.%s.part", cache_dir, safe_id, ext);
+    int pn = snprintf(part_path, sizeof(part_path), "%s/%s.%s.%ld.%llu.part",
+                      cache_dir, safe_id, ext, (long)getpid(), part_seq);
     if (fn < 0 || (size_t)fn >= sizeof(final_path) ||
         pn < 0 || (size_t)pn >= sizeof(part_path)) {
         bgm4_secure_zero(dl_url, sizeof(dl_url));
@@ -316,24 +470,32 @@ int offline_dl_download_one_sync(bgm4_offline_dl_t *dl, const bgm4_track_t *trac
         return -EACCES;
     }
 
-    if (atomic_load(&dl->stop_requested)) {
+    if (atomic_load_explicit(&dl->stop_requested, memory_order_acquire)) {
         bgm4_secure_zero(dl_url, sizeof(dl_url));
         record_dl_failure(dl, BGM4_DL_CANCELLED, "stopped");
         return -ECANCELED;
     }
-    atomic_store(&dl->cancel_current, 0);
 
     pthread_once(&g_curl_init_once, init_curl_global_once);
 
-    int fd = open(part_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+    int fd = open(part_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
     if (fd < 0) {
-        int err = -errno;
+        int saved = errno;
         bgm4_secure_zero(dl_url, sizeof(dl_url));
-        record_dl_failure(dl, BGM4_DL_ERROR, strerror(errno));
-        return err;
+        record_dl_failure(dl, BGM4_DL_ERROR, strerror(saved));
+        return -saved;
     }
 
     pthread_mutex_lock(&dl->mu);
+    if (atomic_load_explicit(&dl->stop_requested, memory_order_acquire)) {
+        pthread_mutex_unlock(&dl->mu);
+        close(fd);
+        unlink(part_path);
+        bgm4_secure_zero(dl_url, sizeof(dl_url));
+        record_dl_failure(dl, BGM4_DL_CANCELLED, "stopped");
+        return -ECANCELED;
+    }
+    uint64_t my_cancel_gen = atomic_load_explicit(&dl->cancel_gen, memory_order_acquire);
     dl->snap.status = BGM4_DL_DOWNLOADING;
     copy_str(dl->snap.active_track_id, sizeof(dl->snap.active_track_id), track->id);
     dl->snap.bytes_done = 0;
@@ -351,57 +513,133 @@ int offline_dl_download_one_sync(bgm4_offline_dl_t *dl, const bgm4_track_t *trac
     }
 
     dl_xfer_ctx_t xctx;
+    memset(&xctx, 0, sizeof(xctx));
     xctx.dl = dl;
     xctx.fd = fd;
-    xctx.write_err = 0;
-    xctx.bytes_written = 0;
+    xctx.cancel_gen = my_cancel_gen;
 
     char errbuf[CURL_ERROR_SIZE];
     errbuf[0] = '\0';
+    int is_https = (strncasecmp(dl_url, "https://", 8) == 0);
+    CURLcode set_rc = CURLE_OK;
+
+#define DL_SETOPT(handle, opt, val) do {                     \
+    set_rc = curl_easy_setopt((handle), (opt), (val));       \
+    if (set_rc != CURLE_OK) {                                \
+        goto fail_setopt;                                    \
+    }                                                        \
+} while (0)
+
+    DL_SETOPT(curl, CURLOPT_ERRORBUFFER, errbuf);
+    DL_SETOPT(curl, CURLOPT_URL, dl_url);
+    DL_SETOPT(curl, CURLOPT_WRITEFUNCTION, dl_write_cb);
+    DL_SETOPT(curl, CURLOPT_WRITEDATA, &xctx);
+    DL_SETOPT(curl, CURLOPT_HEADERFUNCTION, dl_header_cb);
+    DL_SETOPT(curl, CURLOPT_HEADERDATA, &xctx);
+    DL_SETOPT(curl, CURLOPT_XFERINFOFUNCTION, dl_xfer_cb);
+    DL_SETOPT(curl, CURLOPT_XFERINFODATA, &xctx);
+    DL_SETOPT(curl, CURLOPT_NOPROGRESS, 0L);
+
+#if defined(LIBCURL_VERSION_NUM) && LIBCURL_VERSION_NUM >= 0x074d00
     struct curl_blob ca_blob;
     ca_blob.data = (void *)bgm4_cacert_pem;
     ca_blob.len = bgm4_cacert_pem_len;
     ca_blob.flags = CURL_BLOB_NOCOPY;
+    DL_SETOPT(curl, CURLOPT_CAINFO_BLOB, &ca_blob);
+#else
+    char ca_path[BGM4_MAX_PATH_LEN];
+    int cn = snprintf(ca_path, sizeof(ca_path), "%s/cacert.pem", BGM4_ROOT_DIR);
+    if (cn < 0 || (size_t)cn >= sizeof(ca_path)) {
+        curl_easy_cleanup(curl);
+        bgm4_secure_zero(dl_url, sizeof(dl_url));
+        close(fd);
+        unlink(part_path);
+        record_dl_failure(dl, BGM4_DL_ERROR, "cacert path too long");
+        return -ENAMETOOLONG;
+    }
+    struct stat ca_st;
+    if (stat(ca_path, &ca_st) != 0 || (size_t)ca_st.st_size != bgm4_cacert_pem_len) {
+        int crc = bgm4_atomic_write_file(ca_path, bgm4_cacert_pem, bgm4_cacert_pem_len, 0644);
+        if (crc != 0) {
+            curl_easy_cleanup(curl);
+            bgm4_secure_zero(dl_url, sizeof(dl_url));
+            close(fd);
+            unlink(part_path);
+            record_dl_failure(dl, BGM4_DL_ERROR, "failed to write cacert.pem");
+            return crc;
+        }
+    }
+    DL_SETOPT(curl, CURLOPT_CAINFO, ca_path);
+#endif
 
-    curl_easy_setopt(curl, CURLOPT_URL, dl_url);
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, dl_write_cb);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &xctx);
-    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, dl_xfer_cb);
-    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &xctx);
-    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
-    curl_easy_setopt(curl, CURLOPT_CAINFO_BLOB, &ca_blob);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
-    curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
-    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
-    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 5000L);
-    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1024L);
-    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 30L);
-    curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errbuf);
+    DL_SETOPT(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+    DL_SETOPT(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+    DL_SETOPT(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    DL_SETOPT(curl, CURLOPT_MAXREDIRS, 5L);
+
+#if defined(LIBCURL_VERSION_NUM) && LIBCURL_VERSION_NUM >= 0x075500
+    const char *allowed_protos = is_https ? "https" : "http,https";
+    DL_SETOPT(curl, CURLOPT_PROTOCOLS_STR, allowed_protos);
+    DL_SETOPT(curl, CURLOPT_REDIR_PROTOCOLS_STR, allowed_protos);
+#else
+    long allowed_protos = (long)(is_https ? CURLPROTO_HTTPS : (CURLPROTO_HTTP | CURLPROTO_HTTPS));
+    DL_SETOPT(curl, CURLOPT_PROTOCOLS, allowed_protos);
+    DL_SETOPT(curl, CURLOPT_REDIR_PROTOCOLS, allowed_protos);
+#endif
+
+    DL_SETOPT(curl, CURLOPT_NOSIGNAL, 1L);
+    DL_SETOPT(curl, CURLOPT_CONNECTTIMEOUT_MS, 5000L);
+    DL_SETOPT(curl, CURLOPT_LOW_SPEED_LIMIT, 1024L);
+    DL_SETOPT(curl, CURLOPT_LOW_SPEED_TIME, 30L);
+
+#undef DL_SETOPT
 
     CURLcode res = curl_easy_perform(curl);
     long http_code = 0;
     (void)curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
-    curl_easy_cleanup(curl);
-    bgm4_secure_zero(dl_url, sizeof(dl_url));
 
-    if (res == CURLE_ABORTED_BY_CALLBACK || atomic_load(&dl->cancel_current) ||
-        atomic_load(&dl->stop_requested)) {
+    if (res == CURLE_ABORTED_BY_CALLBACK ||
+        atomic_load_explicit(&dl->cancel_gen, memory_order_acquire) != xctx.cancel_gen ||
+        atomic_load_explicit(&dl->stop_requested, memory_order_acquire)) {
+        curl_easy_cleanup(curl);
+        bgm4_secure_zero(dl_url, sizeof(dl_url));
         close(fd);
         unlink(part_path);
         record_dl_failure(dl, BGM4_DL_CANCELLED, "cancelled");
         return -ECANCELED;
     }
     if (res != CURLE_OK) {
+        curl_easy_cleanup(curl);
+        bgm4_secure_zero(dl_url, sizeof(dl_url));
         close(fd);
         unlink(part_path);
-        const char *msg = (errbuf[0] != '\0') ? errbuf : curl_easy_strerror(res);
+        const char *msg = (xctx.reject_reason[0] != '\0') ? xctx.reject_reason
+                          : (errbuf[0] != '\0') ? errbuf
+                          : curl_easy_strerror(res);
         record_dl_failure(dl, BGM4_DL_ERROR, msg);
         return (xctx.write_err != 0) ? xctx.write_err : -EIO;
     }
+    if (is_https) {
+        char *eff_url = NULL;
+        if (curl_easy_getinfo(curl, CURLINFO_EFFECTIVE_URL, &eff_url) != CURLE_OK ||
+            !eff_url || strncasecmp(eff_url, "https://", 8) != 0) {
+            curl_easy_cleanup(curl);
+            bgm4_secure_zero(dl_url, sizeof(dl_url));
+            close(fd);
+            unlink(part_path);
+            record_dl_failure(dl, BGM4_DL_ERROR, "https downgrade rejected");
+            return -EPROTO;
+        }
+    }
+    char *ct_info = NULL;
+    int ct_bad = xctx.content_type_bad;
+    if (!ct_bad && curl_easy_getinfo(curl, CURLINFO_CONTENT_TYPE, &ct_info) == CURLE_OK &&
+        ct_info && ct_info[0] != '\0') {
+        ct_bad = is_bad_content_type(ct_info);
+    }
+    curl_easy_cleanup(curl);
+    bgm4_secure_zero(dl_url, sizeof(dl_url));
+
     if (http_code < 200 || http_code >= 300) {
         char msg[64];
         snprintf(msg, sizeof(msg), "http status %ld", http_code);
@@ -410,28 +648,57 @@ int offline_dl_download_one_sync(bgm4_offline_dl_t *dl, const bgm4_track_t *trac
         record_dl_failure(dl, BGM4_DL_ERROR, msg);
         return -EIO;
     }
-    if (fsync(fd) != 0) {
-        int err = -errno;
+    if (ct_bad) {
         close(fd);
         unlink(part_path);
-        record_dl_failure(dl, BGM4_DL_ERROR, strerror(errno));
-        return err;
+        record_dl_failure(dl, BGM4_DL_ERROR, "non-audio content-type");
+        return -EPROTO;
+    }
+    if (xctx.bytes_written == 0) {
+        close(fd);
+        unlink(part_path);
+        record_dl_failure(dl, BGM4_DL_ERROR, "empty response body");
+        return -EPROTO;
+    }
+    if (!xctx.sniff_done && xctx.sniff_len > 0 &&
+        is_bad_payload_prefix(xctx.sniff_buf, xctx.sniff_len)) {
+        close(fd);
+        unlink(part_path);
+        record_dl_failure(dl, BGM4_DL_ERROR, "server returned error payload");
+        return -EPROTO;
+    }
+    if (fsync(fd) != 0) {
+        int saved = errno;
+        close(fd);
+        unlink(part_path);
+        record_dl_failure(dl, BGM4_DL_ERROR, strerror(saved));
+        return -saved;
     }
     if (close(fd) != 0) {
-        int err = -errno;
+        int saved = errno;
         unlink(part_path);
-        record_dl_failure(dl, BGM4_DL_ERROR, strerror(errno));
-        return err;
+        record_dl_failure(dl, BGM4_DL_ERROR, strerror(saved));
+        return -saved;
     }
     if (rename(part_path, final_path) != 0) {
-        int err = -errno;
+        int saved = errno;
         unlink(part_path);
-        record_dl_failure(dl, BGM4_DL_ERROR, strerror(errno));
-        return err;
+        record_dl_failure(dl, BGM4_DL_ERROR, strerror(saved));
+        return -saved;
     }
     int dfd = open(cache_dir, O_RDONLY);
     if (dfd >= 0) {
-        (void)fsync(dfd);
+        if (fsync(dfd) != 0) {
+            int saved = errno;
+            if (saved != EINVAL && saved != ENOTSUP
+#ifdef EOPNOTSUPP
+                && saved != EOPNOTSUPP
+#endif
+            ) {
+                bgm4_log(BGM4_LOG_WARN, "fsync cache dir %s failed: %s",
+                         cache_dir, strerror(saved));
+            }
+        }
         close(dfd);
     }
 
@@ -450,6 +717,14 @@ int offline_dl_download_one_sync(bgm4_offline_dl_t *dl, const bgm4_track_t *trac
 
     notify_companion_cached(dl, track, final_path, xctx.bytes_written);
     return 0;
+
+fail_setopt:
+    curl_easy_cleanup(curl);
+    bgm4_secure_zero(dl_url, sizeof(dl_url));
+    close(fd);
+    unlink(part_path);
+    record_dl_failure(dl, BGM4_DL_ERROR, curl_easy_strerror(set_rc));
+    return -EIO;
 }
 
 static void *offline_dl_thread(void *arg) {
@@ -484,7 +759,7 @@ bgm4_offline_dl_t *offline_dl_create(bgm4_ipc_client_t *cli) {
     if (!dl) return NULL;
     dl->cli = cli;
     atomic_store(&dl->stop_requested, 0);
-    atomic_store(&dl->cancel_current, 0);
+    atomic_store(&dl->cancel_gen, 0);
     dl->queue = (bgm4_track_t *)calloc(DL_QUEUE_CAP, sizeof(bgm4_track_t));
     if (!dl->queue || pthread_mutex_init(&dl->mu, NULL) != 0) {
         free(dl->queue);
@@ -506,8 +781,7 @@ int offline_dl_start(bgm4_offline_dl_t *dl) {
     pthread_once(&g_curl_init_once, init_curl_global_once);
     (void)bgm4_ensure_dirs();
     (void)offline_dl_sweep_stale_parts(BGM4_CACHE_DIR);
-    atomic_store(&dl->stop_requested, 0);
-    atomic_store(&dl->cancel_current, 0);
+    atomic_store_explicit(&dl->stop_requested, 0, memory_order_release);
     int rc = bgm4_thread_spawn(&dl->thread, BGM4_DEFAULT_THREAD_STACK,
                                "bgm4_offline_dl", offline_dl_thread, dl);
     if (rc != 0) return rc;
@@ -517,9 +791,11 @@ int offline_dl_start(bgm4_offline_dl_t *dl) {
 
 void offline_dl_stop(bgm4_offline_dl_t *dl) {
     if (!dl || !dl->thread_started) return;
-    atomic_store(&dl->stop_requested, 1);
-    atomic_store(&dl->cancel_current, 1);
+    atomic_store_explicit(&dl->stop_requested, 1, memory_order_release);
     pthread_mutex_lock(&dl->mu);
+    if (dl->snap.status == BGM4_DL_DOWNLOADING) {
+        (void)atomic_fetch_add_explicit(&dl->cancel_gen, 1ULL, memory_order_release);
+    }
     pthread_cond_broadcast(&dl->cv);
     pthread_mutex_unlock(&dl->mu);
     (void)pthread_join(dl->thread, NULL);
@@ -559,7 +835,11 @@ int offline_dl_enqueue(bgm4_offline_dl_t *dl, const bgm4_track_t *track) {
 
 void offline_dl_cancel_current(bgm4_offline_dl_t *dl) {
     if (!dl) return;
-    atomic_store(&dl->cancel_current, 1);
+    pthread_mutex_lock(&dl->mu);
+    if (dl->snap.status == BGM4_DL_DOWNLOADING) {
+        (void)atomic_fetch_add_explicit(&dl->cancel_gen, 1ULL, memory_order_release);
+    }
+    pthread_mutex_unlock(&dl->mu);
 }
 
 void offline_dl_get_snapshot(bgm4_offline_dl_t *dl, bgm4_dl_snapshot_t *out) {

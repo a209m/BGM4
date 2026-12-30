@@ -312,13 +312,25 @@ static void post_volume(bgm4_ipc_client_t *cli, int vol) {
     ipc_client_post_action(cli, BGM4_ROUTE_VOLUME, body);
 }
 
-static void post_seek(bgm4_ipc_client_t *cli, uint32_t pos_ms) {
+static void post_seek(bgm4_ipc_client_t *cli, uint32_t pos_ms, const char *expected_track_id) {
     if (!cli) {
         return;
     }
-    char body[64];
-    snprintf(body, sizeof(body), "{\"%s\":%u}", BGM4_JSON_POSITION_MS, pos_ms);
+    cJSON *root = cJSON_CreateObject();
+    if (!root) {
+        return;
+    }
+    cJSON_AddNumberToObject(root, BGM4_JSON_POSITION_MS, static_cast<double>(pos_ms));
+    if (expected_track_id && expected_track_id[0] != '\0') {
+        cJSON_AddStringToObject(root, "expected_track_id", expected_track_id);
+    }
+    char *body = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!body) {
+        return;
+    }
     ipc_client_post_action(cli, BGM4_ROUTE_SEEK, body);
+    cJSON_free(body);
 }
 
 static void post_mode(bgm4_ipc_client_t *cli, int shuffle, bgm4_repeat_mode_t repeat) {
@@ -1197,6 +1209,13 @@ extern "C" void bgm4_ui_sync_from_clients(bgm4_ui_state_t *ui, bgm4_ipc_client_t
         }
         bgm4_playback_state_t st;
         if (ipc_client_get_state(cli, &st) == 0) {
+            if (strcmp(st.server_boot_id, ui->state.server_boot_id) != 0 ||
+                st.state_rev < ui->state.state_rev) {
+                ui->has_synced_queue = 0;
+                ui->has_synced_library = 0;
+                ui->has_synced_config = 0;
+                ui->dirty = 1;
+            }
             if (st.state_rev != ui->state.state_rev ||
                 st.position_ms != ui->state.position_ms ||
                 st.status != ui->state.status ||
@@ -1206,29 +1225,46 @@ extern "C" void bgm4_ui_sync_from_clients(bgm4_ui_state_t *ui, bgm4_ipc_client_t
             }
             ui->state = st;
         }
-        uint32_t qcnt = 0;
-        uint64_t qrev = 0;
-        if (ipc_client_get_queue(cli, ui->queue, BGM4_QUEUE_MAX_TRACKS, &qcnt, &qrev) == 0) {
-            if (qcnt != ui->queue_count || qrev != ui->state.queue_rev) {
-                ui->dirty = 1;
+        uint64_t cli_qrev = ipc_client_get_queue_rev(cli);
+        if (!ui->has_synced_queue || cli_qrev != ui->synced_queue_rev) {
+            uint32_t qcnt = 0;
+            uint64_t qrev = 0;
+            if (ipc_client_get_queue(cli, ui->queue, BGM4_QUEUE_MAX_TRACKS, &qcnt, &qrev) == 0) {
+                if (!ui->has_synced_queue || qcnt != ui->queue_count ||
+                    qrev != ui->synced_queue_rev) {
+                    ui->dirty = 1;
+                }
+                ui->queue_count = qcnt;
+                ui->synced_queue_rev = cli_qrev;
+                ui->has_synced_queue = 1;
             }
-            ui->queue_count = qcnt;
         }
-        uint32_t lcnt = 0;
-        if (ipc_client_get_local_library(cli, ui->library, BGM4_QUEUE_MAX_TRACKS, &lcnt) == 0) {
-            if (lcnt != ui->library_count) {
-                ui->dirty = 1;
+        uint64_t cli_lrev = ipc_client_get_library_rev(cli);
+        if (!ui->has_synced_library || cli_lrev != ui->synced_library_rev) {
+            uint32_t lcnt = 0;
+            if (ipc_client_get_local_library(cli, ui->library, BGM4_QUEUE_MAX_TRACKS, &lcnt) == 0) {
+                if (!ui->has_synced_library || lcnt != ui->library_count) {
+                    ui->dirty = 1;
+                }
+                ui->library_count = lcnt;
+                ui->synced_library_rev = cli_lrev;
+                ui->has_synced_library = 1;
             }
-            ui->library_count = lcnt;
         }
         if (ui->config_dirty) {
             if (post_config_sync(cli, &ui->config) == 0) {
                 ui->config_dirty = 0;
             }
         } else {
-            bgm4_config_t cfg;
-            if (ipc_client_get_config(cli, &cfg) == 0) {
-                ui->config = cfg;
+            uint64_t cli_crev = ipc_client_get_config_rev(cli);
+            if (!ui->has_synced_config || cli_crev != ui->synced_config_rev) {
+                bgm4_config_t cfg;
+                if (ipc_client_get_config(cli, &cfg) == 0) {
+                    ui->config = cfg;
+                    ui->synced_config_rev = cli_crev;
+                    ui->has_synced_config = 1;
+                    ui->dirty = 1;
+                }
             }
         }
     } else {
@@ -1438,7 +1474,8 @@ extern "C" int bgm4_ui_handle_input(bgm4_ui_state_t *ui, const bgm4_input_t *in,
             ui->state.position_ms = (ui->state.position_ms >= 10000U)
                 ? (ui->state.position_ms - 10000U)
                 : 0U;
-            post_seek(cli, ui->state.position_ms);
+            post_seek(cli, ui->state.position_ms,
+                      ui->state.has_now_playing ? ui->state.now_playing.id : nullptr);
             set_toast(ui, "Seek -10s");
         } else {
             ui->state.volume = (ui->state.volume >= 5) ? (ui->state.volume - 5) : 0;
@@ -1454,7 +1491,8 @@ extern "C" int bgm4_ui_handle_input(bgm4_ui_state_t *ui, const bgm4_input_t *in,
                 next_pos = ui->state.duration_ms;
             }
             ui->state.position_ms = next_pos;
-            post_seek(cli, ui->state.position_ms);
+            post_seek(cli, ui->state.position_ms,
+                      ui->state.has_now_playing ? ui->state.now_playing.id : nullptr);
             set_toast(ui, "Seek +10s");
         } else {
             ui->state.volume = (ui->state.volume <= 95) ? (ui->state.volume + 5) : 100;
@@ -1558,7 +1596,7 @@ extern "C" int bgm4_ui_handle_input(bgm4_ui_state_t *ui, const bgm4_input_t *in,
                         }
                     }
                     ui->state.position_ms = bm->position_ms;
-                    post_seek(cli, bm->position_ms);
+                    post_seek(cli, bm->position_ms, bm->track_id);
                     set_toast(ui, "Jumped to bookmark");
                 }
                 break;

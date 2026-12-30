@@ -4,6 +4,7 @@
 #include "companion/companion_internal.h"
 #include "common/atomic_file.h"
 #include "common/paths.h"
+#include "cJSON.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -25,8 +26,8 @@ struct bgm4_daemon_ctx {
     _Atomic int shutdown_requested;
     pthread_mutex_t cmd_mu;
     int cmd_mu_inited;
-    int started;
-    int stop_timed_out;
+    _Atomic int started;
+    _Atomic int stop_timed_out;
     bgm4_queue_state_t *queue;
     bgm4_music_core_t *music_core;
     bgm4_stream_ring_t ring;
@@ -45,9 +46,10 @@ static uint64_t monotonic_ms(void) {
 static uint32_t remaining_budget_ms(uint64_t deadline_ms) {
     uint64_t now = monotonic_ms();
     if (now >= deadline_ms) {
-        return 0U;
+        return 1U; /* Never pass 0 (infinite wait) to *_join(). */
     }
-    return (uint32_t)(deadline_ms - now);
+    uint64_t rem = deadline_ms - now;
+    return (rem == 0U) ? 1U : (uint32_t)rem;
 }
 
 static void generate_token_hex(char out[BGM4_TOKEN_HEX_LEN + 1]) {
@@ -109,8 +111,18 @@ static void push_metadata(bgm4_daemon_ctx_t *ctx) {
     music_core_notify_metadata(ctx->music_core, &st);
 }
 
+static pthread_once_t g_cjson_hooks_once = PTHREAD_ONCE_INIT;
+
+static void init_cjson_hooks_once(void) {
+    cJSON_Hooks hooks;
+    hooks.malloc_fn = bgm4_tracked_alloc;
+    hooks.free_fn = bgm4_tracked_free;
+    cJSON_InitHooks(&hooks);
+}
+
 bgm4_daemon_ctx_t *bgm4_daemon_create(const bgm4_daemon_opts_t *opts) {
     (void)bgm4_stdio_lock_init();
+    pthread_once(&g_cjson_hooks_once, init_cjson_hooks_once);
     int heap_rc = bgm4_flex_heap_init(BGM4_COMPANION_HEAP_BUDGET);
     if (heap_rc != 0) {
         bgm4_log(BGM4_LOG_ERROR, "flex heap init failed: %d", heap_rc);
@@ -128,6 +140,9 @@ bgm4_daemon_ctx_t *bgm4_daemon_create(const bgm4_daemon_opts_t *opts) {
         return NULL;
     }
     ctx->cmd_mu_inited = 1;
+    atomic_init(&ctx->shutdown_requested, 0);
+    atomic_init(&ctx->started, 0);
+    atomic_init(&ctx->stop_timed_out, 0);
     ctx->ipc_port = (ctx->opts.ipc_port != 0) ? ctx->opts.ipc_port : (uint16_t)BGM4_IPC_PORT;
     if (ctx->opts.shutdown_budget_ms == 0) {
         ctx->opts.shutdown_budget_ms = 2200U;
@@ -153,10 +168,6 @@ bgm4_daemon_ctx_t *bgm4_daemon_create(const bgm4_daemon_opts_t *opts) {
     }
 
     generate_token_hex(ctx->token);
-    int tok_rc = bgm4_atomic_write_file(BGM4_TOKEN_PATH, ctx->token, BGM4_TOKEN_HEX_LEN, 0600);
-    if (tok_rc != 0) {
-        bgm4_log(BGM4_LOG_WARN, "failed to write token file %s: %d", BGM4_TOKEN_PATH, tok_rc);
-    }
 
     if (stream_ring_init(&ctx->ring) != 0) {
         bgm4_log(BGM4_LOG_ERROR, "stream_ring_init failed");
@@ -205,12 +216,22 @@ int bgm4_daemon_start(bgm4_daemon_ctx_t *ctx) {
     if (!ctx) {
         return -EINVAL;
     }
-    if (ctx->started) {
+    if (atomic_load(&ctx->started)) {
         return 0;
     }
     atomic_store(&ctx->shutdown_requested, 0);
 
-    int rc = ipc_server_start(ctx->ipc);
+    int rc = ipc_server_bind(ctx->ipc);
+    if (rc != 0) {
+        bgm4_log(BGM4_LOG_ERROR, "ipc_server_bind failed: %d", rc);
+        return rc;
+    }
+    int tok_rc = bgm4_atomic_write_file(BGM4_TOKEN_PATH, ctx->token, BGM4_TOKEN_HEX_LEN, 0600);
+    if (tok_rc != 0) {
+        bgm4_log(BGM4_LOG_WARN, "failed to write token file %s: %d", BGM4_TOKEN_PATH, tok_rc);
+    }
+
+    rc = ipc_server_start(ctx->ipc);
     if (rc != 0) {
         bgm4_log(BGM4_LOG_ERROR, "ipc_server_start failed: %d", rc);
         return rc;
@@ -231,7 +252,7 @@ int bgm4_daemon_start(bgm4_daemon_ctx_t *ctx) {
         (void)net_loader_join(ctx->loader, 500U);
         return rc;
     }
-    ctx->started = 1;
+    atomic_store(&ctx->started, 1);
     return 0;
 }
 
@@ -261,7 +282,7 @@ int bgm4_daemon_stop(bgm4_daemon_ctx_t *ctx, uint32_t timeout_ms) {
     }
 
     int rc = 0;
-    if (ctx->started) {
+    if (atomic_load(&ctx->started)) {
         /* Signal all workers first so teardown runs concurrently, then join T4 -> T3 -> T2. */
         if (ctx->ipc) ipc_server_request_stop(ctx->ipc);
         if (ctx->loader) net_loader_request_stop(ctx->loader);
@@ -281,10 +302,10 @@ int bgm4_daemon_stop(bgm4_daemon_ctx_t *ctx, uint32_t timeout_ms) {
             rc = -ETIMEDOUT;
         }
         if (rc == 0) {
-            ctx->started = 0;
-            ctx->stop_timed_out = 0;
+            atomic_store(&ctx->started, 0);
+            atomic_store(&ctx->stop_timed_out, 0);
         } else {
-            ctx->stop_timed_out = 1;
+            atomic_store(&ctx->stop_timed_out, 1);
         }
     }
 
@@ -301,12 +322,18 @@ void bgm4_daemon_destroy(bgm4_daemon_ctx_t *ctx) {
     if (!ctx) {
         return;
     }
-    if (ctx->started) {
-        (void)bgm4_daemon_stop(ctx, ctx->opts.shutdown_budget_ms);
-    }
-    if (ctx->stop_timed_out) {
-        bgm4_log(BGM4_LOG_WARN, "daemon destroy skipping free while worker join timed out");
+    if (atomic_load(&ctx->stop_timed_out)) {
+        bgm4_log(BGM4_LOG_WARN, "daemon destroy skipping free after previous stop timeout");
         return;
+    }
+    if (atomic_load(&ctx->started)) {
+        int stop_rc = bgm4_daemon_stop(ctx, ctx->opts.shutdown_budget_ms);
+        if (stop_rc != 0 || atomic_load(&ctx->stop_timed_out)) {
+            bgm4_log(BGM4_LOG_WARN,
+                     "daemon destroy skipping free while worker join timed out (rc=%d)",
+                     stop_rc);
+            return;
+        }
     }
     if (ctx->ipc) ipc_server_destroy(ctx->ipc);
     if (ctx->loader) net_loader_destroy(ctx->loader);
@@ -466,7 +493,8 @@ int bgm4_daemon_cmd_prev(bgm4_daemon_ctx_t *ctx) {
     return rc;
 }
 
-int bgm4_daemon_cmd_seek(bgm4_daemon_ctx_t *ctx, uint32_t pos_ms) {
+int bgm4_daemon_cmd_seek_checked(bgm4_daemon_ctx_t *ctx, uint32_t pos_ms,
+                                 const char *expected_track_id) {
     if (!ctx) {
         return -EINVAL;
     }
@@ -474,15 +502,21 @@ int bgm4_daemon_cmd_seek(bgm4_daemon_ctx_t *ctx, uint32_t pos_ms) {
     bgm4_playback_state_t st;
     queue_state_get_snapshot(ctx->queue, &st);
     int rc;
-    if (!st.has_now_playing) {
-        rc = -EINVAL;
-    } else if (st.now_playing.source == BGM4_SOURCE_ICY) {
+    if (!st.has_now_playing ||
+        (expected_track_id && expected_track_id[0] != '\0' &&
+         strcmp(st.now_playing.id, expected_track_id) != 0)) {
+        rc = -EAGAIN;
+    } else if (st.now_playing.source == BGM4_SOURCE_ICY || st.is_live) {
         rc = -ENOTSUP;
     } else {
         rc = cmd_play_track_locked(ctx, &st.now_playing, pos_ms);
     }
     pthread_mutex_unlock(&ctx->cmd_mu);
     return rc;
+}
+
+int bgm4_daemon_cmd_seek(bgm4_daemon_ctx_t *ctx, uint32_t pos_ms) {
+    return bgm4_daemon_cmd_seek_checked(ctx, pos_ms, NULL);
 }
 
 int bgm4_daemon_cmd_volume(bgm4_daemon_ctx_t *ctx, int volume) {

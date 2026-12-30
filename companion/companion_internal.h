@@ -52,6 +52,7 @@ typedef struct {
 typedef struct {
     uint8_t *buf;
     uint32_t cap; /* power of two */
+    int used_flex;
     _Atomic uint32_t head; /* producer writes */
     _Atomic uint32_t tail; /* consumer reads */
     uint8_t *probe;
@@ -126,6 +127,14 @@ int queue_state_notify_cached(bgm4_queue_state_t *qs, const char *track_id,
                               const char *local_path, const char *art_path, uint64_t size_bytes);
 int queue_state_scan_local(bgm4_queue_state_t *qs, bgm4_track_t *out, uint32_t max_count,
                            uint32_t *out_count);
+int bgm4_serialize_tracks_http_response(const bgm4_track_t *tracks, uint32_t count,
+                                        const char *server_boot_id, int include_rev,
+                                        uint64_t queue_rev,
+                                        char **out_resp, size_t *out_len,
+                                        int *out_used_flex);
+int queue_state_export_queue_http(bgm4_queue_state_t *qs,
+                                  char **out_resp, size_t *out_len,
+                                  int *out_used_flex);
 int queue_state_get_config(bgm4_queue_state_t *qs, bgm4_config_t *out, int include_password);
 int queue_state_update_config(bgm4_queue_state_t *qs, const bgm4_config_t *cfg, int update_pass);
 
@@ -133,6 +142,7 @@ int queue_state_update_config(bgm4_queue_state_t *qs, const bgm4_config_t *cfg, 
 bgm4_music_core_t *music_core_create(void);
 void music_core_destroy(bgm4_music_core_t *mc);
 int music_core_is_ready(const bgm4_music_core_t *mc);
+int music_core_is_bgm_banned(const bgm4_music_core_t *mc);
 void music_core_notify_metadata(bgm4_music_core_t *mc, const bgm4_playback_state_t *st);
 int music_core_poll_event(bgm4_music_core_t *mc, bgm4_panel_event_t *out, int timeout_ms);
 void music_core_inject_event(bgm4_music_core_t *mc, bgm4_panel_event_type_t type, int value);
@@ -145,8 +155,8 @@ void music_core_bgm_close(bgm4_music_core_t *mc);
 int stream_ring_init(bgm4_stream_ring_t *r);
 void stream_ring_destroy(bgm4_stream_ring_t *r);
 uint32_t stream_ring_reset(bgm4_stream_ring_t *r, int codec_hint);
-uint32_t stream_ring_free_space(const bgm4_stream_ring_t *r);
-uint32_t stream_ring_used_space(const bgm4_stream_ring_t *r);
+uint32_t stream_ring_free_space(bgm4_stream_ring_t *r, uint32_t expected_epoch);
+uint32_t stream_ring_used_space(bgm4_stream_ring_t *r, uint32_t expected_epoch);
 uint32_t stream_ring_write(bgm4_stream_ring_t *r, const uint8_t *data, uint32_t len, uint32_t epoch);
 void stream_ring_set_eof(bgm4_stream_ring_t *r, uint32_t epoch);
 void stream_ring_set_aborted(bgm4_stream_ring_t *r, uint32_t epoch);
@@ -208,6 +218,7 @@ void net_loader_request_stop(bgm4_net_loader_t *nl);
 int net_loader_join(bgm4_net_loader_t *nl, uint32_t timeout_ms);
 int net_loader_submit_cmd(bgm4_net_loader_t *nl, const bgm4_loader_cmd_t *cmd);
 void net_loader_notify_ring_space(bgm4_net_loader_t *nl);
+void net_loader_notify_wake(bgm4_net_loader_t *nl);
 int net_loader_subsonic_browse(bgm4_net_loader_t *nl, const char *mode,
                                const char *query, const char *playlist_id,
                                bgm4_track_t *out, uint32_t max_count, uint32_t *out_count);
@@ -218,6 +229,7 @@ int net_loader_test_stream_local_file(bgm4_net_loader_t *nl, const char *path, u
 /* ---- ipc_server.c ---- */
 bgm4_ipc_server_t *ipc_server_create(bgm4_daemon_ctx_t *ctx, uint16_t port, const char *token);
 void ipc_server_destroy(bgm4_ipc_server_t *srv);
+int ipc_server_bind(bgm4_ipc_server_t *srv);
 int ipc_server_start(bgm4_ipc_server_t *srv);
 void ipc_server_request_stop(bgm4_ipc_server_t *srv);
 int ipc_server_join(bgm4_ipc_server_t *srv, uint32_t timeout_ms);
@@ -244,6 +256,8 @@ int bgm4_daemon_cmd_pause(bgm4_daemon_ctx_t *ctx, int paused);
 int bgm4_daemon_cmd_next(bgm4_daemon_ctx_t *ctx, int user_initiated);
 int bgm4_daemon_cmd_prev(bgm4_daemon_ctx_t *ctx);
 int bgm4_daemon_cmd_seek(bgm4_daemon_ctx_t *ctx, uint32_t pos_ms);
+int bgm4_daemon_cmd_seek_checked(bgm4_daemon_ctx_t *ctx, uint32_t pos_ms,
+                                 const char *expected_track_id);
 int bgm4_daemon_cmd_volume(bgm4_daemon_ctx_t *ctx, int volume);
 int bgm4_daemon_cmd_mode(bgm4_daemon_ctx_t *ctx, int shuffle, bgm4_repeat_mode_t repeat);
 void bgm4_daemon_on_track_eof(bgm4_daemon_ctx_t *ctx, uint32_t epoch);

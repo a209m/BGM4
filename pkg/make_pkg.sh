@@ -8,6 +8,7 @@ EBOOT_ELF="${1:-${REPO_ROOT}/build-ps4/eboot.elf}"
 EBOOT2_ELF="${2:-${REPO_ROOT}/build-ps4/eboot2.elf}"
 OUT_DIR="${3:-${REPO_ROOT}/build-ps4/pkg}"
 SFO_JSON="${SCRIPT_DIR}/param.sfo.json"
+ICON0_PATH="${ICON0_PATH:-${SCRIPT_DIR}/sce_sys/icon0.png}"
 
 if [[ -z "${OO_PS4_TOOLCHAIN:-}" ]]; then
     echo "ERROR: OO_PS4_TOOLCHAIN environment variable is not set." >&2
@@ -50,7 +51,7 @@ else
     exit 1
 fi
 
-for f in "${EBOOT_ELF}" "${EBOOT2_ELF}" "${SFO_JSON}"; do
+for f in "${EBOOT_ELF}" "${EBOOT2_ELF}" "${SFO_JSON}" "${ICON0_PATH}"; do
     if [[ ! -f "${f}" ]]; then
         echo "ERROR: Required file missing: ${f}" >&2
         exit 1
@@ -64,6 +65,7 @@ PKG_PATH="${OUT_DIR}/BGM4.pkg"
 
 rm -rf "${STAGE_DIR}" "${WORK_DIR}"
 mkdir -p "${STAGE_DIR}/sce_sys" "${WORK_DIR}"
+cp "${ICON0_PATH}" "${STAGE_DIR}/sce_sys/icon0.png"
 
 # Convert both companion (eboot2.elf) and UI app (eboot.elf) into signed FSELFs.
 "${CREATE_FSELF}" -in="${EBOOT_ELF}" -out="${WORK_DIR}/eboot.oelf" \
@@ -85,6 +87,7 @@ FIXED_MAX_LEN = {
     "APP_VER": 8,
     "CATEGORY": 4,
     "CONTENT_ID": 48,
+    "FORMAT": 4,
     "TITLE": 128,
     "TITLE_ID": 12,
     "VERSION": 8,
@@ -162,6 +165,7 @@ cat > "${GP4_PATH}" <<EOF
     <file targ_path="eboot.bin" orig_path="${STAGE_DIR}/eboot.bin"/>
     <file targ_path="eboot2.bin" orig_path="${STAGE_DIR}/eboot2.bin"/>
     <file targ_path="sce_sys/param.sfo" orig_path="${STAGE_DIR}/sce_sys/param.sfo"/>
+    <file targ_path="sce_sys/icon0.png" orig_path="${STAGE_DIR}/sce_sys/icon0.png"/>
   </files>
   <rootdir>
     <dir targ_name="sce_sys"/>

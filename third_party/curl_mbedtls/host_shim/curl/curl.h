@@ -15,6 +15,8 @@ typedef void CURLM;
 typedef int CURLcode;
 typedef int CURLMcode;
 
+#define LIBCURL_VERSION_NUM 0x080701
+
 #define CURLE_OK 0
 #define CURLE_UNSUPPORTED_PROTOCOL 1
 #define CURLE_COULDNT_CONNECT 7
@@ -25,6 +27,7 @@ typedef int CURLMcode;
 #define CURLE_ABORTED_BY_CALLBACK 42
 #define CURLE_SSL_CONNECT_ERROR 35
 #define CURLE_GOT_NOTHING 52
+#define CURLE_RECV_ERROR 56
 
 #define CURLM_OK 0
 #define CURLM_BAD_HANDLE 1
@@ -42,6 +45,11 @@ typedef int CURLMcode;
 #define CURLPAUSE_ALL (CURLPAUSE_RECV | CURLPAUSE_SEND)
 #define CURLPAUSE_CONT 0
 
+#define CURLPROTO_HTTP  (1L << 0)
+#define CURLPROTO_HTTPS (1L << 1)
+
+#define CURLINFO_EFFECTIVE_URL 0x100001
+#define CURLINFO_CONTENT_TYPE  0x100012
 #define CURLINFO_RESPONSE_CODE 0x200002
 
 #define CURLMSG_DONE 1
@@ -95,7 +103,11 @@ typedef enum {
     CURLOPT_RANGE = 10007,
     CURLOPT_XFERINFOFUNCTION = 20219,
     CURLOPT_XFERINFODATA = 10057,
-    CURLOPT_NOPROGRESS = 43
+    CURLOPT_NOPROGRESS = 43,
+    CURLOPT_FRESH_CONNECT = 74,
+    CURLOPT_CAINFO = 10065,
+    CURLOPT_PROTOCOLS = 181,
+    CURLOPT_REDIR_PROTOCOLS = 182
 } CURLoption;
 
 typedef size_t (*curl_write_callback)(char *ptr, size_t size, size_t nmemb, void *userdata);

@@ -19,8 +19,14 @@ extern int mock_curl_add_route(const char *match_substr, const char *headers,
                                const uint8_t *body, size_t body_len,
                                long http_code, size_t chunk_size,
                                int stall_forever, CURLcode force_err);
+extern int mock_curl_add_route_ex(const char *match_substr, const char *headers,
+                                  const uint8_t *body, size_t body_len,
+                                  long http_code, size_t chunk_size,
+                                  int stall_forever, CURLcode force_err,
+                                  int max_uses, const char *effective_url_override);
 extern void mock_curl_get_stats(int *pause_events, int *resume_events, int *cainfo_seen,
                                 int *redir_restricted, int *icy_alias, int *nosignal);
+extern void mock_curl_get_extra_stats(int *total_requests, int *fresh_connect_seen);
 
 typedef struct {
     char title[BGM4_MAX_STR_LEN];
@@ -158,7 +164,8 @@ static void test_queue_state_caps_and_redaction(void) {
         snprintf(big[i].id, sizeof(big[i].id), "trk_%u", i);
         snprintf(big[i].title, sizeof(big[i].title), "Track %u", i);
         big[i].source = BGM4_SOURCE_SUBSONIC;
-        snprintf(big[i].url, sizeof(big[i].url), "https://srv/rest/stream?id=%u&t=secret&s=salt", i);
+        snprintf(big[i].url, sizeof(big[i].url),
+                 "https://user:pwpass@srv/rest/stream?id=%u&T=secret&SALT=mysalt&API_KEY=mykey&P=encpw", i);
     }
     assert(queue_state_replace(qs, big, BGM4_QUEUE_MAX_TRACKS + 1, 0, NULL) == -EINVAL);
     assert(queue_state_replace(qs, big, BGM4_QUEUE_MAX_TRACKS, 0, NULL) == 0);
@@ -181,10 +188,14 @@ static void test_queue_state_caps_and_redaction(void) {
 
     char *state_json = NULL;
     size_t slen = 0;
-    assert(bgm4_read_file_bounded(bgm4_path_state(), 1024 * 1024, &state_json, &slen) == 0);
+    assert(bgm4_read_file_bounded(bgm4_path_state(), 4 * 1024 * 1024, &state_json, &slen) == 0);
     assert(strstr(state_json, "\"schema_version\":1") != NULL);
     assert(strstr(state_json, "topsecret") == NULL);
-    assert(strstr(state_json, "t=secret") == NULL);
+    assert(strstr(state_json, "T=secret") == NULL);
+    assert(strstr(state_json, "mysalt") == NULL);
+    assert(strstr(state_json, "mykey") == NULL);
+    assert(strstr(state_json, "encpw") == NULL);
+    assert(strstr(state_json, "pwpass") == NULL);
     free(state_json);
 
     queue_state_destroy(qs);
@@ -310,11 +321,187 @@ static void test_daemon_audio_backpressure_and_shutdown(const char *root) {
     char missing[320];
     snprintf(missing, sizeof(missing), "%s/missing_usb.mp3", root);
     uint32_t ep = stream_ring_reset(&ring, BGM4_CODEC_MP3);
+    assert(stream_ring_used_space(&ring, ep + 99U) == 0U);
+    assert(stream_ring_free_space(&ring, ep + 99U) == 0U);
     assert(net_loader_test_stream_local_file(nl, missing, ep, &out_err) < 0);
     assert(out_err == ENOENT);
     net_loader_destroy(nl);
     stream_ring_destroy(&ring);
 
+    bgm4_daemon_destroy(ctx);
+}
+
+static void test_flex_heap_1000_track_export(void) {
+    assert(bgm4_flex_heap_init(BGM4_COMPANION_HEAP_BUDGET) == 0);
+    bgm4_queue_state_t *qs = queue_state_create();
+    assert(qs != NULL);
+
+    bgm4_track_t *big = (bgm4_track_t *)calloc(BGM4_QUEUE_MAX_TRACKS, sizeof(bgm4_track_t));
+    assert(big != NULL);
+    for (uint32_t i = 0; i < BGM4_QUEUE_MAX_TRACKS; i++) {
+        snprintf(big[i].id, sizeof(big[i].id), "fx_%u", i);
+        snprintf(big[i].title, sizeof(big[i].title), "Track \"#%u\" \\ mix", i);
+        big[i].source = BGM4_SOURCE_SUBSONIC;
+        snprintf(big[i].url, sizeof(big[i].url),
+                 "https://u:pw@srv/rest/stream?id=%u&salt=s%u&api_key=k%u", i, i, i);
+    }
+    assert(queue_state_replace(qs, big, BGM4_QUEUE_MAX_TRACKS, 0, NULL) == 0);
+    free(big);
+
+    assert(queue_state_flush_if_dirty(qs, 1) == 0);
+
+    char *resp = NULL;
+    size_t resp_len = 0;
+    int used_flex = 0;
+    assert(queue_state_export_queue_http(qs, &resp, &resp_len, &used_flex) == 0);
+    assert(resp != NULL && resp_len > 0 && used_flex == 1);
+    assert(strstr(resp, "HTTP/1.1 200 OK\r\n") == resp);
+    assert(strstr(resp, "salt=") == NULL && strstr(resp, "api_key=") == NULL);
+    assert(strstr(resp, "fx_999") != NULL);
+
+    bgm4_heap_stats_t hs;
+    bgm4_heap_stats(&hs);
+    assert(hs.peak_bytes < BGM4_COMPANION_HEAP_BUDGET);
+
+    bgm4_heap_free(resp);
+    queue_state_destroy(qs);
+    bgm4_flex_heap_destroy();
+}
+
+static void test_net_loader_errors_retry_and_wake(void) {
+    (void)unlink(bgm4_path_state());
+    sink_state_t sink;
+    memset(&sink, 0, sizeof(sink));
+    bgm4_daemon_opts_t opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.ipc_port = 0;
+    opts.skip_ucred = 1;
+    opts.host_pcm_write = sink_write;
+    opts.host_pcm_close = sink_close;
+    opts.host_pcm_ctx = &sink;
+    opts.shutdown_budget_ms = 2200;
+
+    bgm4_daemon_ctx_t *ctx = bgm4_daemon_create(&opts);
+    assert(ctx != NULL);
+    assert(bgm4_daemon_start(ctx) == 0);
+
+    /* 1. Permanent 404 -> ERROR with exact 1 request (zero retries) */
+    mock_curl_reset();
+    assert(mock_curl_add_route("perm404.example", "HTTP/1.1 404 Not Found\r\n\r\n",
+                               (const uint8_t *)"nope", 4, 404, 64, 0, CURLE_OK) == 0);
+    bgm4_track_t t;
+    memset(&t, 0, sizeof(t));
+    strcpy(t.id, "e404");
+    t.source = BGM4_SOURCE_ICY;
+    strcpy(t.url, "https://perm404.example/live");
+    assert(bgm4_daemon_cmd_play_track(ctx, &t, 0) == 0);
+    uint64_t dl = now_ms() + 1000;
+    bgm4_playback_state_t st;
+    do {
+        queue_state_get_snapshot(bgm4_daemon_queue(ctx), &st);
+        if (st.status == BGM4_STATUS_ERROR) break;
+        struct timespec ts = { 0, 10000000L };
+        nanosleep(&ts, NULL);
+    } while (now_ms() < dl);
+    assert(st.status == BGM4_STATUS_ERROR);
+    int reqs = 0, fresh = 0;
+    mock_curl_get_extra_stats(&reqs, &fresh);
+    assert(reqs == 1);
+
+    /* 2. Reject HTTP 200 XML/JSON error, 0-byte body, and text/html Content-Type */
+    const char *cases_match[] = { "xml200.example", "json200.example", "zero200.example", "htmlct.example" };
+    const char *cases_hdr[] = {
+        "HTTP/1.1 200 OK\r\n\r\n",
+        "HTTP/1.1 200 OK\r\n\r\n",
+        "HTTP/1.1 200 OK\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n"
+    };
+    const char *cases_body[] = {
+        "\xEF\xBB\xBF<?xml version=\"1.0\"?><subsonic-response status=\"failed\"/>",
+        "{\"subsonic-response\":{\"status\":\"failed\"}}",
+        "",
+        "RIFFFAKE"
+    };
+    for (int i = 0; i < 4; i++) {
+        mock_curl_reset();
+        assert(mock_curl_add_route(cases_match[i], cases_hdr[i],
+                                   (const uint8_t *)cases_body[i], strlen(cases_body[i]),
+                                   200, 64, 0, CURLE_OK) == 0);
+        memset(&t, 0, sizeof(t));
+        snprintf(t.id, sizeof(t.id), "rej_%d", i);
+        t.source = BGM4_SOURCE_ICY;
+        snprintf(t.url, sizeof(t.url), "https://%s/s", cases_match[i]);
+        assert(bgm4_daemon_cmd_play_track(ctx, &t, 0) == 0);
+        dl = now_ms() + 1000;
+        do {
+            queue_state_get_snapshot(bgm4_daemon_queue(ctx), &st);
+            if (st.status == BGM4_STATUS_ERROR) break;
+            struct timespec ts = { 0, 10000000L };
+            nanosleep(&ts, NULL);
+        } while (now_ms() < dl);
+        assert(st.status == BGM4_STATUS_ERROR);
+        mock_curl_get_extra_stats(&reqs, &fresh);
+        assert(reqs == 1);
+    }
+
+    /* 3a. net_loader_notify_wake() alone sets FRESH_CONNECT on a single CURLE_OK request */
+    mock_curl_reset();
+    size_t wav_len = 0;
+    uint8_t *wav = make_test_wav(4800, 48000, &wav_len);
+    assert(mock_curl_add_route("wake.example", "ICY 200 OK\r\n\r\n",
+                               wav, wav_len, 200, 4096, 0, CURLE_OK) == 0);
+    atomic_store(&sink.frames_written, 0);
+    net_loader_notify_wake(bgm4_daemon_loader(ctx));
+    struct timespec wake_ts = { 0, 30000000L };
+    nanosleep(&wake_ts, NULL);
+    memset(&t, 0, sizeof(t));
+    strcpy(t.id, "wake1");
+    t.source = BGM4_SOURCE_ICY;
+    t.codec = BGM4_CODEC_WAV;
+    strcpy(t.url, "https://wake.example/live");
+    assert(bgm4_daemon_cmd_play_track(ctx, &t, 0) == 0);
+    dl = now_ms() + 1500;
+    do {
+        mock_curl_get_extra_stats(&reqs, &fresh);
+        if (reqs == 1 && fresh == 1 && atomic_load(&sink.frames_written) >= 1024) break;
+        struct timespec ts = { 0, 20000000L };
+        nanosleep(&ts, NULL);
+    } while (now_ms() < dl);
+    assert(reqs == 1 && fresh == 1 && atomic_load(&sink.frames_written) >= 1024);
+
+    /* 3b. CURLE_RECV_ERROR (56) backoff reconnect on ICY (first retry >= 450 ms) */
+    mock_curl_reset();
+    assert(mock_curl_add_route_ex("retry.example", "ICY 200 OK\r\n\r\n",
+                                  NULL, 0, 200, 64, 0, CURLE_RECV_ERROR, 1, NULL) == 0);
+    assert(mock_curl_add_route_ex("retry.example", "ICY 200 OK\r\n\r\n",
+                                  wav, wav_len, 200, 4096, 0, CURLE_OK, 0, NULL) == 0);
+    free(wav);
+    atomic_store(&sink.frames_written, 0);
+    memset(&t, 0, sizeof(t));
+    strcpy(t.id, "retry1");
+    t.source = BGM4_SOURCE_ICY;
+    t.codec = BGM4_CODEC_WAV;
+    strcpy(t.url, "https://retry.example/live");
+    uint64_t retry_t0 = now_ms();
+    assert(bgm4_daemon_cmd_play_track(ctx, &t, 0) == 0);
+    dl = now_ms() + 2500;
+    do {
+        mock_curl_get_extra_stats(&reqs, &fresh);
+        if (reqs >= 2 && atomic_load(&sink.frames_written) >= 1024) break;
+        struct timespec ts = { 0, 20000000L };
+        nanosleep(&ts, NULL);
+    } while (now_ms() < dl);
+    assert(reqs >= 2 && (now_ms() - retry_t0) >= 450ULL && atomic_load(&sink.frames_written) >= 1024);
+
+    /* 4. Stale expected_epoch returns 0 on non-empty stream ring */
+    bgm4_stream_ring_t *r = bgm4_daemon_ring(ctx);
+    uint32_t ep = stream_ring_reset(r, BGM4_CODEC_MP3);
+    assert(stream_ring_write(r, (const uint8_t *)"ABCD", 4U, ep) == 4U);
+    assert(stream_ring_used_space(r, ep) == 4U);
+    assert(stream_ring_used_space(r, ep + 1U) == 0U);
+    assert(stream_ring_free_space(r, ep + 1U) == 0U);
+
+    assert(bgm4_daemon_stop(ctx, 2200) == 0);
     bgm4_daemon_destroy(ctx);
 }
 
@@ -330,7 +517,9 @@ int main(void) {
     test_md5_and_subsonic();
     test_icy_one_byte_splits();
     test_queue_state_caps_and_redaction();
+    test_flex_heap_1000_track_export();
     test_daemon_audio_backpressure_and_shutdown(root);
+    test_net_loader_errors_retry_and_wake();
 
     printf("TEST_COMPANION_PASS\n");
     return 0;

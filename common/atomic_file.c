@@ -4,6 +4,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,15 +13,21 @@
 #include <unistd.h>
 
 #ifndef O_NOFOLLOW
-#define O_NOFOLLOW 0
+#ifdef __ORBIS__
+#define O_NOFOLLOW 0x0100
+#else
+#error "O_NOFOLLOW required"
+#endif
 #endif
 
-static void fsync_parent_dir(const char *path) {
+static _Atomic uint64_t g_tmp_seq = 0;
+
+static int fsync_parent_dir(const char *path) {
     const char *slash = strrchr(path, '/');
     if (!slash) {
-        return;
+        return 0;
     }
-    char dir[512];
+    char dir[768];
     size_t dlen = (size_t)(slash - path);
     if (dlen == 0) {
         dir[0] = '/';
@@ -29,26 +36,42 @@ static void fsync_parent_dir(const char *path) {
         memcpy(dir, path, dlen);
         dir[dlen] = '\0';
     } else {
-        return;
+        return -ENAMETOOLONG;
     }
     int dfd = open(dir, O_RDONLY);
-    if (dfd >= 0) {
-        (void)fsync(dfd);
-        close(dfd);
+    if (dfd < 0) {
+        return -errno;
     }
+    int rc = 0;
+    if (fsync(dfd) != 0) {
+        int err = errno;
+        if (err != EINVAL && err != ENOTSUP
+#ifdef EOPNOTSUPP
+            && err != EOPNOTSUPP
+#endif
+        ) {
+            rc = -err;
+        }
+    }
+    if (close(dfd) != 0 && rc == 0) {
+        rc = -errno;
+    }
+    return rc;
 }
 
 int bgm4_atomic_write_file(const char *path, const void *data, size_t len, mode_t mode) {
     if (!path || path[0] != '/' || (!data && len > 0)) {
         return -EINVAL;
     }
-    char tmp_path[640];
-    int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld", path, (long)getpid());
+    char tmp_path[768];
+    uint64_t seq = atomic_fetch_add_explicit(&g_tmp_seq, 1ULL, memory_order_relaxed) + 1ULL;
+    int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld.%llu",
+                     path, (long)getpid(), (unsigned long long)seq);
     if (n < 0 || (size_t)n >= sizeof(tmp_path)) {
         return -ENAMETOOLONG;
     }
 
-    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, mode);
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode);
     if (fd < 0) {
         return -errno;
     }
@@ -65,6 +88,11 @@ int bgm4_atomic_write_file(const char *path, const void *data, size_t len, mode_
             close(fd);
             unlink(tmp_path);
             return err;
+        }
+        if (w == 0) {
+            close(fd);
+            unlink(tmp_path);
+            return -EIO;
         }
         written += (size_t)w;
     }
@@ -85,8 +113,7 @@ int bgm4_atomic_write_file(const char *path, const void *data, size_t len, mode_
         unlink(tmp_path);
         return err;
     }
-    fsync_parent_dir(path);
-    return 0;
+    return fsync_parent_dir(path);
 }
 
 int bgm4_read_file_bounded(const char *path, size_t max_bytes, char **out_buf, size_t *out_len) {

@@ -16,9 +16,20 @@
 #include <orbis/UserService.h>
 #endif
 
+#include <memory>
+#include <new>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef __ORBIS__
+#ifndef ORBIS_USER_SERVICE_ERROR_ALREADY_INITIALIZED
+#define ORBIS_USER_SERVICE_ERROR_ALREADY_INITIALIZED ((int)0x80960003U)
+#endif
+#ifndef ORBIS_PAD_ERROR_ALREADY_INITIALIZED
+#define ORBIS_PAD_ERROR_ALREADY_INITIALIZED ((int)0x80920004U)
+#endif
+#endif
 
 #ifndef BGM4_HOST_TEST
 
@@ -76,7 +87,8 @@ static void pad_try_open(PadState *ps, uint64_t now_ms) {
     }
     ps->last_open_try_ms = now_ms;
     if (!ps->initialized) {
-        if (scePadInit() == 0) {
+        int pad_rc = scePadInit();
+        if (pad_rc == 0 || pad_rc == ORBIS_PAD_ERROR_ALREADY_INITIALIZED) {
             ps->initialized = 1;
         } else {
             return;
@@ -249,6 +261,7 @@ int main(int argc, char **argv) {
     ImGuiIO &io = ImGui::GetIO();
     io.IniFilename = nullptr;
     io.LogFilename = nullptr;
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
 
     bgm4_ui_apply_theme();
     ImGui_ImplSDL2_InitForSDLRenderer(window, renderer);
@@ -263,10 +276,36 @@ int main(int argc, char **argv) {
         offline_dl_start(dl);
     }
 
-    bgm4_ui_state_t ui;
-    bgm4_ui_init(&ui);
+    auto ui = std::unique_ptr<bgm4_ui_state_t>(new (std::nothrow) bgm4_ui_state_t());
+    if (!ui) {
+        bgm4_log(BGM4_LOG_ERROR, "Failed to allocate UI state");
+        if (dl) {
+            offline_dl_stop(dl);
+            offline_dl_destroy(dl);
+        }
+        if (cli) {
+            ipc_client_stop(cli);
+            ipc_client_destroy(cli);
+        }
+        ImGui_ImplSDLRenderer2_Shutdown();
+        ImGui_ImplSDL2_Shutdown();
+        ImGui::DestroyContext();
+        SDL_DestroyRenderer(renderer);
+        SDL_DestroyWindow(window);
+        SDL_Quit();
+        return 1;
+    }
+    bgm4_ui_init(ui.get());
 
 #ifdef __ORBIS__
+    int user_service_inited = 0;
+    int us_rc = sceUserServiceInitialize(nullptr);
+    if (us_rc == 0) {
+        user_service_inited = 1;
+    } else if (us_rc != ORBIS_USER_SERVICE_ERROR_ALREADY_INITIALIZED) {
+        bgm4_log(BGM4_LOG_WARN, "sceUserServiceInitialize failed: 0x%08X",
+                 static_cast<unsigned int>(us_rc));
+    }
     PadState pad;
     memset(&pad, 0, sizeof(pad));
     pad.handle = -1;
@@ -297,9 +336,9 @@ int main(int argc, char **argv) {
         pad_poll(&pad, frame_start, &input);
 #endif
 
-        bgm4_ui_sync_from_clients(&ui, cli, dl);
-        int acted = bgm4_ui_handle_input(&ui, &input, cli, dl);
-        if (acted || ui.dirty) {
+        bgm4_ui_sync_from_clients(ui.get(), cli, dl);
+        int acted = bgm4_ui_handle_input(ui.get(), &input, cli, dl);
+        if (acted || ui->dirty) {
             last_active_ms = frame_start;
         }
 
@@ -307,8 +346,8 @@ int main(int argc, char **argv) {
         ImGui_ImplSDL2_NewFrame();
         ImGui::NewFrame();
 
-        bgm4_ui_render(&ui);
-        ui.dirty = 0;
+        bgm4_ui_render(ui.get());
+        ui->dirty = 0;
 
         ImGui::Render();
         SDL_SetRenderDrawColor(renderer,
@@ -320,7 +359,7 @@ int main(int argc, char **argv) {
         ImGui_ImplSDLRenderer2_RenderDrawData(ImGui::GetDrawData(), renderer);
         SDL_RenderPresent(renderer);
 
-        uint32_t target_ms = frame_delay_ms(&ui, acted, frame_start, last_active_ms);
+        uint32_t target_ms = frame_delay_ms(ui.get(), acted, frame_start, last_active_ms);
         uint64_t elapsed = SDL_GetTicks64() - frame_start;
         if (elapsed < target_ms) {
             SDL_Delay(static_cast<uint32_t>(target_ms - elapsed));
@@ -329,6 +368,9 @@ int main(int argc, char **argv) {
 
 #ifdef __ORBIS__
     pad_close(&pad);
+    if (user_service_inited) {
+        sceUserServiceTerminate();
+    }
 #endif
 
     if (dl) {

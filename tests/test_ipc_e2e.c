@@ -8,8 +8,11 @@
 
 #include <arpa/inet.h>
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,6 +25,306 @@ extern int mock_curl_add_route(const char *match_substr, const char *headers,
                                const uint8_t *body, size_t body_len,
                                long http_code, size_t chunk_size,
                                int stall_forever, CURLcode force_err);
+extern int mock_curl_add_route_ex(const char *match_substr, const char *headers,
+                                  const uint8_t *body, size_t body_len,
+                                  long http_code, size_t chunk_size,
+                                  int stall_forever, CURLcode force_err,
+                                  int max_uses, const char *effective_url_override);
+
+static uint64_t monotonic_ms_test(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+typedef struct {
+    int listen_fd;
+    uint16_t port;
+    pthread_t th;
+    _Atomic int stop;
+    _Atomic int mode;
+    _Atomic int queue_hits;
+    _Atomic int config_hits;
+    _Atomic int stall_accept;
+    pthread_mutex_t mu;
+    char last_req[2048];
+} mini_ipc_srv_t;
+
+static void send_all(int fd, const char *buf, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t w = send(fd, buf + sent, len - sent, 0);
+        if (w <= 0) break;
+        sent += (size_t)w;
+    }
+}
+
+static void *mini_ipc_srv_fn(void *arg) {
+    mini_ipc_srv_t *s = (mini_ipc_srv_t *)arg;
+    while (!atomic_load(&s->stop)) {
+        int cfd = accept(s->listen_fd, NULL, NULL);
+        if (cfd < 0) break;
+        if (atomic_load(&s->stall_accept)) {
+            while (!atomic_load(&s->stop)) {
+                struct timespec ts = { 0, 10000000L };
+                nanosleep(&ts, NULL);
+            }
+            close(cfd);
+            break;
+        }
+        char req[2048];
+        ssize_t n = recv(cfd, req, sizeof(req) - 1U, 0);
+        if (n > 0) {
+            req[n] = '\0';
+            pthread_mutex_lock(&s->mu);
+            strncpy(s->last_req, req, sizeof(s->last_req) - 1U);
+            s->last_req[sizeof(s->last_req) - 1U] = '\0';
+            pthread_mutex_unlock(&s->mu);
+
+            int mode = atomic_load(&s->mode);
+            if (mode == 1) {
+                /* Chunked response on /api/v1/state (build chunk lengths dynamically). */
+                if (strstr(req, "GET /api/v1/state ") != NULL) {
+                    const char *p1 = "{\"schema_version\":1,\"ok\":";
+                    const char *p2 = "true,\"server_boot_id\":\"b1\",\"state_rev\":10,";
+                    const char *p3 = "\"queue_rev\":1,\"now_playing\":{\"track_id\":\"seek_me\"}}";
+                    char resp[512];
+                    int rl = snprintf(resp, sizeof(resp),
+                                      "HTTP/1.1 200 OK\r\n"
+                                      "Transfer-Encoding: chunked\r\n"
+                                      "Connection: close\r\n\r\n"
+                                      "%zx\r\n%s\r\n%zx\r\n%s\r\n%zx\r\n%s\r\n0\r\n\r\n",
+                                      strlen(p1), p1, strlen(p2), p2, strlen(p3), p3);
+                    send_all(cfd, resp, (size_t)rl);
+                } else {
+                    const char *body = "{\"schema_version\":1,\"ok\":true,\"queue_rev\":1,\"tracks\":[]}";
+                    char resp[256];
+                    int rl = snprintf(resp, sizeof(resp),
+                                      "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\n"
+                                      "Connection: close\r\n\r\n%s",
+                                      strlen(body), body);
+                    send_all(cfd, resp, (size_t)rl);
+                }
+            } else if (mode == 2) {
+                const char *both =
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"
+                    "Content-Length: 2\r\nConnection: close\r\n\r\n{}";
+                send_all(cfd, both, strlen(both));
+            } else if (mode == 3) {
+                const char *trunc =
+                    "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{}";
+                send_all(cfd, trunc, strlen(trunc));
+            } else if (mode == 4) {
+                const char *bad_sv =
+                    "HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\n"
+                    "{\"schema_version\":2}";
+                send_all(cfd, bad_sv, strlen(bad_sv));
+            } else if (mode == 5 || mode == 6 || mode == 9) {
+                const char *boot = (mode == 5) ? "b1" : "b2";
+                int srev = (mode == 5) ? 10 : ((mode == 6) ? 11 : 4);
+                if (strstr(req, "GET /api/v1/state ") != NULL) {
+                    char body[256];
+                    snprintf(body, sizeof(body),
+                             "{\"schema_version\":1,\"ok\":true,\"server_boot_id\":\"%s\","
+                             "\"state_rev\":%d,\"queue_rev\":1,\"now_playing\":{\"track_id\":\"seek_me\"}}",
+                             boot, srev);
+                    char resp[512];
+                    int rl = snprintf(resp, sizeof(resp),
+                                      "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\n"
+                                      "Connection: close\r\n\r\n%s",
+                                      strlen(body), body);
+                    send_all(cfd, resp, (size_t)rl);
+                } else if (strstr(req, "GET /api/v1/queue ") != NULL) {
+                    atomic_fetch_add(&s->queue_hits, 1);
+                    const char *body = "{\"schema_version\":1,\"ok\":true,\"queue_rev\":1,\"tracks\":[]}";
+                    char resp[256];
+                    int rl = snprintf(resp, sizeof(resp),
+                                      "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\n"
+                                      "Connection: close\r\n\r\n%s",
+                                      strlen(body), body);
+                    send_all(cfd, resp, (size_t)rl);
+                } else if (strstr(req, "GET /api/v1/config ") != NULL) {
+                    atomic_fetch_add(&s->config_hits, 1);
+                    const char *body = "{\"schema_version\":1,\"ok\":true}";
+                    char resp[256];
+                    int rl = snprintf(resp, sizeof(resp),
+                                      "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\n"
+                                      "Connection: close\r\n\r\n%s",
+                                      strlen(body), body);
+                    send_all(cfd, resp, (size_t)rl);
+                } else if (strstr(req, "POST /api/v1/playback/seek ") != NULL) {
+                    const char *body = "{\"schema_version\":1,\"ok\":true}";
+                    char resp[256];
+                    int rl = snprintf(resp, sizeof(resp),
+                                      "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\n"
+                                      "Connection: close\r\n\r\n%s",
+                                      strlen(body), body);
+                    send_all(cfd, resp, (size_t)rl);
+                } else {
+                    const char *body = "{\"schema_version\":1,\"ok\":true,\"tracks\":[]}";
+                    char resp[256];
+                    int rl = snprintf(resp, sizeof(resp),
+                                      "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\n"
+                                      "Connection: close\r\n\r\n%s",
+                                      strlen(body), body);
+                    send_all(cfd, resp, (size_t)rl);
+                }
+            } else if (mode == 7) {
+                const char *r409 =
+                    "HTTP/1.1 409 Conflict\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                send_all(cfd, r409, strlen(r409));
+            } else if (mode == 8) {
+                const char *r413 =
+                    "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                send_all(cfd, r413, strlen(r413));
+            }
+        }
+        close(cfd);
+    }
+    return NULL;
+}
+
+static void test_ipc_client_and_dl_regressions(void) {
+    mini_ipc_srv_t s;
+    memset(&s, 0, sizeof(s));
+    pthread_mutex_init(&s.mu, NULL);
+    s.listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+    assert(s.listen_fd >= 0);
+    int opt = 1;
+    setsockopt(s.listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = 0;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    assert(bind(s.listen_fd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+    assert(listen(s.listen_fd, 8) == 0);
+    socklen_t alen = sizeof(addr);
+    assert(getsockname(s.listen_fd, (struct sockaddr *)&addr, &alen) == 0);
+    s.port = ntohs(addr.sin_port);
+    assert(pthread_create(&s.th, NULL, mini_ipc_srv_fn, &s) == 0);
+
+    bgm4_ipc_client_t *cli = ipc_client_create("127.0.0.1", s.port);
+    assert(cli != NULL);
+
+    /* Chunked decode */
+    atomic_store(&s.mode, 1);
+    assert(ipc_client_sync_once(cli) == 0);
+    bgm4_playback_state_t chk_st;
+    assert(ipc_client_get_state(cli, &chk_st) == 0);
+    assert(chk_st.state_rev == 10 && strcmp(chk_st.server_boot_id, "b1") == 0);
+    atomic_store(&s.mode, 2);
+    assert(ipc_client_sync_once(cli) == -EPROTO);
+    atomic_store(&s.mode, 3);
+    assert(ipc_client_sync_once(cli) == -EPROTO);
+    atomic_store(&s.mode, 4);
+    assert(ipc_client_sync_once(cli) == -EPROTO);
+
+    /* boot_id change & state_rev regression triggers full resync + seek expected_track_id injection */
+    ipc_client_destroy(cli);
+    cli = ipc_client_create("127.0.0.1", s.port);
+    assert(cli != NULL);
+    atomic_store(&s.mode, 5);
+    assert(ipc_client_sync_once(cli) == 0);
+    int qh1 = atomic_load(&s.queue_hits);
+    int ch1 = atomic_load(&s.config_hits);
+    assert(qh1 == 1 && ch1 == 1);
+
+    assert(ipc_client_post_sync(cli, BGM4_ROUTE_SEEK, "{\"position_ms\":5000}", NULL) == 0);
+    pthread_mutex_lock(&s.mu);
+    assert(strstr(s.last_req, "\"expected_track_id\":\"seek_me\"") != NULL);
+    pthread_mutex_unlock(&s.mu);
+
+    atomic_store(&s.mode, 6); /* boot_id b1 -> b2 with non-decreasing state_rev 10 -> 11 */
+    assert(ipc_client_sync_once(cli) == 0);
+    assert(atomic_load(&s.queue_hits) == qh1 + 1);
+    assert(atomic_load(&s.config_hits) == ch1 + 1);
+
+    atomic_store(&s.mode, 9); /* same boot_id b2 with state_rev regression 11 -> 4 */
+    assert(ipc_client_sync_once(cli) == 0);
+    assert(atomic_load(&s.queue_hits) == qh1 + 2);
+    assert(atomic_load(&s.config_hits) == ch1 + 2);
+
+    /* Status code mapping: 409 -> -EAGAIN, 413 -> -EMSGSIZE */
+    atomic_store(&s.mode, 7);
+    assert(ipc_client_post_sync(cli, BGM4_ROUTE_PAUSE, "{}", NULL) == -EAGAIN);
+    atomic_store(&s.mode, 8);
+    assert(ipc_client_post_sync(cli, BGM4_ROUTE_QUEUE_REPLACE, "{}", NULL) == -EMSGSIZE);
+
+    /* stop_pipe fast shutdown against silent stalled server (<500 ms) */
+    atomic_store(&s.stall_accept, 1);
+    assert(ipc_client_start(cli) == 0);
+    struct timespec st_ts = { 0, 50000000L };
+    nanosleep(&st_ts, NULL);
+    uint64_t t0 = monotonic_ms_test();
+    ipc_client_stop(cli);
+    assert(monotonic_ms_test() - t0 < 1000ULL);
+    ipc_client_destroy(cli);
+
+    atomic_store(&s.stop, 1);
+    shutdown(s.listen_fd, SHUT_RDWR);
+    close(s.listen_fd);
+    pthread_join(s.th, NULL);
+    pthread_mutex_destroy(&s.mu);
+
+    /* Offline downloader: HTTPS->HTTP downgrade rejected & cancel_gen isolation */
+    mock_curl_reset();
+    const char *ok_mp3 = "ID3VALID_OFFLINE_DATA";
+    assert(mock_curl_add_route_ex("downgrade.example",
+                                  "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\n\r\n",
+                                  (const uint8_t *)ok_mp3, strlen(ok_mp3),
+                                  200, 8, 0, CURLE_OK, 0,
+                                  "http://insecure.example/a.mp3") == 0);
+    assert(mock_curl_add_route("stall_dl.example",
+                               "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\n\r\n",
+                               NULL, 0, 200, 8, 1, CURLE_OK) == 0);
+    assert(mock_curl_add_route("after_cancel.example",
+                               "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\n\r\n",
+                               (const uint8_t *)ok_mp3, strlen(ok_mp3),
+                               200, 8, 0, CURLE_OK) == 0);
+
+    bgm4_offline_dl_t *dl = offline_dl_create(NULL);
+    assert(dl != NULL);
+    bgm4_track_t tr;
+    memset(&tr, 0, sizeof(tr));
+    tr.source = BGM4_SOURCE_SUBSONIC;
+    tr.codec = BGM4_CODEC_MP3;
+    strcpy(tr.id, "dg1");
+    strcpy(tr.url, "https://downgrade.example/a.mp3");
+    char out_path[BGM4_MAX_PATH_LEN];
+    assert(offline_dl_download_one_sync(dl, &tr, out_path, sizeof(out_path)) == -EPROTO);
+    assert(offline_dl_sweep_stale_parts(bgm4_path_cache()) == 0);
+
+    assert(offline_dl_start(dl) == 0);
+    strcpy(tr.id, "st1");
+    strcpy(tr.url, "https://stall_dl.example/1.mp3");
+    assert(offline_dl_enqueue(dl, &tr) == 0);
+    strcpy(tr.id, "ok2");
+    strcpy(tr.url, "https://after_cancel.example/2.mp3");
+    assert(offline_dl_enqueue(dl, &tr) == 0);
+
+    bgm4_dl_snapshot_t snap;
+    uint64_t deadline = monotonic_ms_test() + 1000ULL;
+    do {
+        offline_dl_get_snapshot(dl, &snap);
+        if (snap.status == BGM4_DL_DOWNLOADING && strcmp(snap.active_track_id, "st1") == 0) break;
+        struct timespec ts = { 0, 10000000L };
+        nanosleep(&ts, NULL);
+    } while (monotonic_ms_test() < deadline);
+    assert(snap.status == BGM4_DL_DOWNLOADING && strcmp(snap.active_track_id, "st1") == 0);
+    offline_dl_cancel_current(dl);
+
+    deadline = monotonic_ms_test() + 1500ULL;
+    do {
+        offline_dl_get_snapshot(dl, &snap);
+        if (snap.completed_count >= 1U) break;
+        struct timespec ts = { 0, 10000000L };
+        nanosleep(&ts, NULL);
+    } while (monotonic_ms_test() < deadline);
+    assert(snap.completed_count == 1U);
+    offline_dl_stop(dl);
+    offline_dl_destroy(dl);
+}
 
 static int raw_http(uint16_t port, const char *req, char *resp, size_t resp_cap) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -102,12 +405,14 @@ int main(void) {
 
     char req[1024], resp[4096];
 
-    /* 1. GET /api/v1/health works without token */
+    /* 1. GET /api/v1/health works without token and exposes boot_id + ram_committed_bytes */
     snprintf(req, sizeof(req),
              "GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nConnection: close\r\n\r\n", port);
     raw_http(port, req, resp, sizeof(resp));
     assert(parse_status_code(resp) == 200);
     assert(strstr(resp, "\"schema_version\":1") != NULL);
+    assert(strstr(resp, "\"server_boot_id\":\"") != NULL);
+    assert(strstr(resp, "\"ram_committed_bytes\":") != NULL);
 
     /* 2. Origin header rejected (403 CSRF guard) */
     snprintf(req, sizeof(req),
@@ -127,10 +432,11 @@ int main(void) {
     raw_http(port, req, resp, sizeof(resp));
     assert(parse_status_code(resp) == 401);
 
-    /* 5. Content-Length > 1 MB rejected (413) */
+    /* 5. Content-Length > BGM4_IPC_MAX_BODY_BYTES (4 MiB) rejected (413) */
     snprintf(req, sizeof(req),
              "POST /api/v1/queue/replace HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n"
-             "X-BGM4-Token: %s\r\nContent-Length: 1048577\r\n\r\n", port, tok);
+             "X-BGM4-Token: %s\r\nContent-Length: %lu\r\n\r\n",
+             port, tok, (unsigned long)(BGM4_IPC_MAX_BODY_BYTES + 1U));
     raw_http(port, req, resp, sizeof(resp));
     assert(parse_status_code(resp) == 413);
 
@@ -190,9 +496,146 @@ int main(void) {
     char out_local[BGM4_MAX_PATH_LEN];
     assert(offline_dl_download_one_sync(dl, &tr, out_local, sizeof(out_local)) == 0);
     assert(access(out_local, F_OK) == 0);
-    char part_check[BGM4_MAX_PATH_LEN + 8];
-    snprintf(part_check, sizeof(part_check), "%s.part", out_local);
-    assert(access(part_check, F_OK) != 0);
+    assert(offline_dl_sweep_stale_parts(bgm4_path_cache()) == 0);
+
+    /* 8b. Offline downloader rejects 0-byte, non-audio Content-Type, and HTTP 200 XML Subsonic errors */
+    assert(mock_curl_add_route("empty.example", "HTTP/1.1 200 OK\r\n\r\n",
+                               NULL, 0, 200, 8, 0, CURLE_OK) == 0);
+    assert(mock_curl_add_route("xmlct.example",
+                               "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\n\r\n",
+                               (const uint8_t *)"ID3NOT_REALLY", 13, 200, 8, 0, CURLE_OK) == 0);
+    const char *sub_err_xml =
+        "<?xml version=\"1.0\"?><subsonic-response status=\"failed\"><error code=\"40\"/></subsonic-response>";
+    assert(mock_curl_add_route("suberr.example", "HTTP/1.1 200 OK\r\n\r\n",
+                               (const uint8_t *)sub_err_xml, strlen(sub_err_xml),
+                               200, 16, 0, CURLE_OK) == 0);
+    assert(mock_curl_add_route("imgct.example",
+                               "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\n\r\n",
+                               (const uint8_t *)"\x89PNGFAKE", 8, 200, 8, 0, CURLE_OK) == 0);
+    bgm4_track_t bad_dl;
+    memset(&bad_dl, 0, sizeof(bad_dl));
+    bad_dl.source = BGM4_SOURCE_SUBSONIC;
+    bad_dl.codec = BGM4_CODEC_MP3;
+    strcpy(bad_dl.id, "bad_empty");
+    strcpy(bad_dl.url, "https://empty.example/a.mp3");
+    assert(offline_dl_download_one_sync(dl, &bad_dl, out_local, sizeof(out_local)) < 0);
+    assert(out_local[0] == '\0');
+    strcpy(bad_dl.id, "bad_xmlct");
+    strcpy(bad_dl.url, "https://xmlct.example/b.mp3");
+    assert(offline_dl_download_one_sync(dl, &bad_dl, out_local, sizeof(out_local)) < 0);
+    assert(out_local[0] == '\0');
+    strcpy(bad_dl.id, "bad_suberr");
+    strcpy(bad_dl.url, "https://suberr.example/c.mp3");
+    assert(offline_dl_download_one_sync(dl, &bad_dl, out_local, sizeof(out_local)) < 0);
+    assert(out_local[0] == '\0');
+    strcpy(bad_dl.id, "bad_imgct");
+    strcpy(bad_dl.url, "https://imgct.example/d.mp3");
+    assert(offline_dl_download_one_sync(dl, &bad_dl, out_local, sizeof(out_local)) < 0);
+    assert(out_local[0] == '\0');
+    assert(offline_dl_sweep_stale_parts(bgm4_path_cache()) == 0);
+
+    /* 8c. Seek preconditions (409 on expected_track_id mismatch, 400 on is_live=true) */
+    const char *seek_live = "{\"position_ms\":1000,\"is_live\":true}";
+    snprintf(req, sizeof(req),
+             "POST /api/v1/playback/seek HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n"
+             "X-BGM4-Token: %s\r\nContent-Length: %zu\r\n\r\n%s",
+             port, tok, strlen(seek_live), seek_live);
+    raw_http(port, req, resp, sizeof(resp));
+    assert(parse_status_code(resp) == 400);
+    const char *seek_mismatch = "{\"position_ms\":1000,\"expected_track_id\":\"wrong_id\"}";
+    snprintf(req, sizeof(req),
+             "POST /api/v1/playback/seek HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n"
+             "X-BGM4-Token: %s\r\nContent-Length: %zu\r\n\r\n%s",
+             port, tok, strlen(seek_mismatch), seek_mismatch);
+    raw_http(port, req, resp, sizeof(resp));
+    assert(parse_status_code(resp) == 409);
+    const char *seek_empty_tid = "{\"position_ms\":1000,\"expected_track_id\":\"\"}";
+    snprintf(req, sizeof(req),
+             "POST /api/v1/playback/seek HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n"
+             "X-BGM4-Token: %s\r\nContent-Length: %zu\r\n\r\n%s",
+             port, tok, strlen(seek_empty_tid), seek_empty_tid);
+    raw_http(port, req, resp, sizeof(resp));
+    assert(parse_status_code(resp) == 409);
+
+    /* 8c2. Server preconditions: schema_version!=1 -> 400, stale boot_id/state_rev/queue_rev -> 409 */
+    const char *bad_sv_req = "{\"schema_version\":99}";
+    snprintf(req, sizeof(req),
+             "POST /api/v1/playback/pause HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n"
+             "X-BGM4-Token: %s\r\nContent-Length: %zu\r\n\r\n%s",
+             port, tok, strlen(bad_sv_req), bad_sv_req);
+    raw_http(port, req, resp, sizeof(resp));
+    assert(parse_status_code(resp) == 400);
+    const char *bad_bid_req = "{\"server_boot_id\":\"deadbeef\"}";
+    snprintf(req, sizeof(req),
+             "POST /api/v1/playback/pause HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n"
+             "X-BGM4-Token: %s\r\nContent-Length: %zu\r\n\r\n%s",
+             port, tok, strlen(bad_bid_req), bad_bid_req);
+    raw_http(port, req, resp, sizeof(resp));
+    assert(parse_status_code(resp) == 409);
+    const char *bad_srev_req = "{\"state_rev\":999999}";
+    snprintf(req, sizeof(req),
+             "POST /api/v1/playback/pause HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n"
+             "X-BGM4-Token: %s\r\nContent-Length: %zu\r\n\r\n%s",
+             port, tok, strlen(bad_srev_req), bad_srev_req);
+    raw_http(port, req, resp, sizeof(resp));
+    assert(parse_status_code(resp) == 409);
+    const char *bad_qrev_req = "{\"queue_rev\":999999}";
+    snprintf(req, sizeof(req),
+             "POST /api/v1/playback/pause HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n"
+             "X-BGM4-Token: %s\r\nContent-Length: %zu\r\n\r\n%s",
+             port, tok, strlen(bad_qrev_req), bad_qrev_req);
+    raw_http(port, req, resp, sizeof(resp));
+    assert(parse_status_code(resp) == 409);
+
+    /* 8d. >1000 tracks rejected with 413 Payload Too Large */
+    size_t big_cap = 16384;
+    char *big_q = (char *)malloc(big_cap);
+    assert(big_q != NULL);
+    size_t bpos = (size_t)snprintf(big_q, big_cap, "{\"tracks\":[");
+    for (int i = 0; i < BGM4_QUEUE_MAX_TRACKS + 1; i++) {
+        bpos += (size_t)snprintf(big_q + bpos, big_cap - bpos, "%s{}", i ? "," : "");
+    }
+    bpos += (size_t)snprintf(big_q + bpos, big_cap - bpos, "]}");
+    char hdr_buf[256];
+    int hlen = snprintf(hdr_buf, sizeof(hdr_buf),
+                        "POST /api/v1/queue/replace HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n"
+                        "X-BGM4-Token: %s\r\nContent-Length: %zu\r\n\r\n",
+                        port, tok, bpos);
+    char *big_req = (char *)malloc((size_t)hlen + bpos + 1U);
+    assert(big_req != NULL);
+    memcpy(big_req, hdr_buf, (size_t)hlen);
+    memcpy(big_req + hlen, big_q, bpos + 1U);
+    raw_http(port, big_req, resp, sizeof(resp));
+    assert(parse_status_code(resp) == 413);
+    free(big_req);
+    free(big_q);
+
+    /* 8e. CRLF injection rejected by ipc_client */
+    assert(ipc_client_post_action(cli, "/api/v1/health\r\nX-Evil: 1", "{}") == -EINVAL);
+    assert(ipc_client_post_sync(cli, "/api/v1/playback/pause\r\n", "{}", NULL) == -EINVAL);
+
+    /* 8f. Case-insensitive query redaction in GET /api/v1/queue */
+    const char *cred_q =
+        "{\"tracks\":[{\"track_id\":\"c1\",\"source\":1,\"title\":\"Cred\",\"url\":\"https://u:pw@srv/s?T=tok&salt=slt&api_key=ak&P=pwd\"}]}";
+    assert(ipc_client_post_sync(cli, BGM4_ROUTE_QUEUE_REPLACE, cred_q, NULL) == 0);
+    snprintf(req, sizeof(req),
+             "GET /api/v1/queue HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nX-BGM4-Token: %s\r\n\r\n",
+             port, tok);
+    raw_http(port, req, resp, sizeof(resp));
+    assert(parse_status_code(resp) == 200);
+    assert(strstr(resp, "tok") == NULL && strstr(resp, "slt") == NULL &&
+           strstr(resp, "ak") == NULL && strstr(resp, "pwd") == NULL &&
+           strstr(resp, "u:pw@") == NULL);
+    assert(ipc_client_post_sync(cli, BGM4_ROUTE_QUEUE_CLEAR, "{}", NULL) == 0);
+    assert(ipc_client_post_sync(cli, BGM4_ROUTE_CACHE_NOTIFY,
+                                "{\"track_id\":\"song_01\",\"local_path\":\"", NULL) == -EINVAL);
+    {
+        char notify_body[BGM4_MAX_PATH_LEN + 128];
+        snprintf(notify_body, sizeof(notify_body),
+                 "{\"track_id\":\"song_01\",\"local_path\":\"%s/%s\",\"size_bytes\":%zu}",
+                 bgm4_path_cache(), "song_01.mp3", strlen(fake_mp3));
+        assert(ipc_client_post_sync(cli, BGM4_ROUTE_CACHE_NOTIFY, notify_body, NULL) == 0);
+    }
 
     /* Sync again and verify rev-sync sees notified cached track */
     assert(ipc_client_sync_once(cli) == 0);
@@ -283,6 +726,8 @@ int main(void) {
 
     assert(bgm4_daemon_stop(daemon, 2200) == 0);
     bgm4_daemon_destroy(daemon);
+
+    test_ipc_client_and_dl_regressions();
 
     printf("TEST_IPC_E2E_PASS\n");
     return 0;

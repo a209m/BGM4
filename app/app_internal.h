@@ -92,6 +92,9 @@ int ipc_client_get_queue(bgm4_ipc_client_t *cli, bgm4_track_t *out, uint32_t max
 int ipc_client_get_local_library(bgm4_ipc_client_t *cli, bgm4_track_t *out, uint32_t max_count,
                                  uint32_t *out_count);
 int ipc_client_get_config(bgm4_ipc_client_t *cli, bgm4_config_t *out);
+uint64_t ipc_client_get_queue_rev(const bgm4_ipc_client_t *cli);
+uint64_t ipc_client_get_library_rev(const bgm4_ipc_client_t *cli);
+uint64_t ipc_client_get_config_rev(const bgm4_ipc_client_t *cli);
 int ipc_client_post_action(bgm4_ipc_client_t *cli, const char *route, const char *json_body);
 int ipc_client_request_refresh_library(bgm4_ipc_client_t *cli);
 int ipc_client_sync_once(bgm4_ipc_client_t *cli);
@@ -128,6 +131,12 @@ typedef struct {
     bgm4_config_t config;
     bgm4_dl_snapshot_t dl;
     int connected;
+    uint64_t synced_queue_rev;
+    uint64_t synced_library_rev;
+    uint64_t synced_config_rev;
+    int has_synced_queue;
+    int has_synced_library;
+    int has_synced_config;
 } bgm4_ui_state_t;
 
 void bgm4_ui_init(bgm4_ui_state_t *ui);

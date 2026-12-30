@@ -73,28 +73,54 @@ int main(void) {
     assert(strcmp(san, "badid01_ok-2") == 0);
     assert(bgm4_sanitize_id("///", san, sizeof(san)) == -EINVAL);
 
-    /* Atomic write + bounded read */
+    /* Atomic write + bounded read (consecutive monotonic .tmp.<pid>.<seq> writes) */
     const char *payload = "{\"ok\":true}";
     assert(bgm4_atomic_write_file(bgm4_path_state(), payload, strlen(payload), 0644) == 0);
+    const char *payload2 = "{\"ok\":true,\"seq\":2}";
+    assert(bgm4_atomic_write_file(bgm4_path_state(), payload2, strlen(payload2), 0644) == 0);
+    char state_copy[320];
+    assert(bgm4_path_get_state(state_copy, sizeof(state_copy)) == 0);
+    assert(strcmp(state_copy, bgm4_path_state()) == 0);
+    char tiny[4];
+    assert(bgm4_path_get_state(tiny, sizeof(tiny)) == -ENAMETOOLONG);
     char *buf = NULL;
     size_t blen = 0;
-    assert(bgm4_read_file_bounded(bgm4_path_state(), 1024, &buf, &blen) == 0);
-    assert(blen == strlen(payload) && strcmp(buf, payload) == 0);
+    assert(bgm4_read_file_bounded(state_copy, 1024, &buf, &blen) == 0);
+    assert(blen == strlen(payload2) && strcmp(buf, payload2) == 0);
     free(buf);
-    assert(bgm4_read_file_bounded(bgm4_path_state(), 4, &buf, &blen) == -EFBIG);
+    assert(bgm4_read_file_bounded(state_copy, 4, &buf, &blen) == -EFBIG);
 
-    /* Flex heap tracking */
+    /* Flex heap tracking + calloc + invalid-pointer free safety */
+    assert(bgm4_flex_heap_is_ready() == 0);
     assert(bgm4_flex_heap_init(1024 * 1024) == 0);
+    assert(bgm4_flex_heap_is_ready() == 1);
     void *p = bgm4_heap_alloc(4096);
     assert(p != NULL);
+    unsigned char *cz = (unsigned char *)bgm4_heap_calloc(16, 64);
+    assert(cz != NULL && cz[0] == 0 && cz[1023] == 0);
+    int stack_sentinel = 1234;
+    bgm4_heap_free(&stack_sentinel); /* unaligned/foreign ptr must be ignored */
+    bgm4_heap_free((unsigned char *)p + 8); /* unaligned ptr must be ignored */
     bgm4_heap_stats_t st;
     bgm4_heap_stats(&st);
-    assert(st.used_bytes >= 4096 && st.peak_bytes >= 4096);
+    assert(st.used_bytes >= 5120 && st.peak_bytes >= 5120 && st.committed_bytes >= st.used_bytes);
     assert(bgm4_heap_alloc(2 * 1024 * 1024) == NULL); /* budget ceiling */
+    bgm4_heap_free(cz);
     bgm4_heap_free(p);
+    bgm4_heap_free(p); /* double-free must be ignored safely */
     bgm4_heap_stats(&st);
     assert(st.used_bytes == 0);
     bgm4_flex_heap_destroy();
+    assert(bgm4_flex_heap_is_ready() == 0);
+
+    /* Tracked libc allocator accounting (used by cJSON hooks) */
+    void *ext = bgm4_tracked_alloc(2048);
+    assert(ext != NULL);
+    bgm4_heap_stats(&st);
+    assert(st.used_bytes >= 2048 && st.peak_bytes >= 2048 && st.committed_bytes >= 2048);
+    bgm4_tracked_free(ext);
+    bgm4_heap_stats(&st);
+    assert(st.used_bytes == 0);
 
     /* Recursive stdio lock concurrency */
     assert(bgm4_stdio_lock_init() == 0);

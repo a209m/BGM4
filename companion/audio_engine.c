@@ -38,6 +38,7 @@ struct bgm4_audio_engine {
 
     pthread_t thread;
     int started;
+    int join_timed_out;
     pthread_mutex_t state_mu;
     pthread_cond_t state_cv;
     _Atomic int thread_done;
@@ -154,6 +155,7 @@ int stream_ring_init(bgm4_stream_ring_t *r) {
     }
     memset(r, 0, sizeof(*r));
     int use_flex = flex_heap_is_ready();
+    r->used_flex = use_flex;
 
     r->cap = BGM4_STREAM_RING_BYTES;
     r->probe_cap = BGM4_PROBE_WINDOW_BYTES;
@@ -196,7 +198,7 @@ void stream_ring_destroy(bgm4_stream_ring_t *r) {
     if (!r) {
         return;
     }
-    int use_flex = flex_heap_is_ready();
+    int use_flex = r->used_flex;
     if (r->buf || r->probe) {
         pthread_cond_destroy(&r->wait_cv);
         pthread_mutex_destroy(&r->wait_mu);
@@ -228,24 +230,45 @@ uint32_t stream_ring_reset(bgm4_stream_ring_t *r, int codec_hint) {
     return next_epoch;
 }
 
-uint32_t stream_ring_free_space(const bgm4_stream_ring_t *r) {
+uint32_t stream_ring_free_space(bgm4_stream_ring_t *r, uint32_t expected_epoch) {
     if (!r || !r->buf || r->cap == 0U) {
+        return 0U;
+    }
+    pthread_mutex_lock(&r->wait_mu);
+    if (expected_epoch != 0U &&
+        atomic_load_explicit(&r->epoch, memory_order_acquire) != expected_epoch) {
+        pthread_mutex_unlock(&r->wait_mu);
         return 0U;
     }
     uint32_t head = atomic_load_explicit(&r->head, memory_order_acquire);
     uint32_t tail = atomic_load_explicit(&r->tail, memory_order_acquire);
     uint32_t used = head - tail;
-    return (used >= r->cap) ? 0U : (r->cap - used);
+    if (used > r->cap) {
+        used = r->cap;
+    }
+    uint32_t free_sp = r->cap - used;
+    pthread_mutex_unlock(&r->wait_mu);
+    return free_sp;
 }
 
-uint32_t stream_ring_used_space(const bgm4_stream_ring_t *r) {
+uint32_t stream_ring_used_space(bgm4_stream_ring_t *r, uint32_t expected_epoch) {
     if (!r || !r->buf || r->cap == 0U) {
+        return 0U;
+    }
+    pthread_mutex_lock(&r->wait_mu);
+    if (expected_epoch != 0U &&
+        atomic_load_explicit(&r->epoch, memory_order_acquire) != expected_epoch) {
+        pthread_mutex_unlock(&r->wait_mu);
         return 0U;
     }
     uint32_t head = atomic_load_explicit(&r->head, memory_order_acquire);
     uint32_t tail = atomic_load_explicit(&r->tail, memory_order_acquire);
     uint32_t used = head - tail;
-    return (used > r->cap) ? r->cap : used;
+    if (used > r->cap) {
+        used = r->cap;
+    }
+    pthread_mutex_unlock(&r->wait_mu);
+    return used;
 }
 
 uint32_t stream_ring_write(bgm4_stream_ring_t *r, const uint8_t *data, uint32_t len, uint32_t epoch) {
@@ -489,38 +512,76 @@ static void ae_maybe_notify_ring_space(bgm4_audio_engine_t *ae,
     }
 }
 
-static void ae_advance_tail(bgm4_audio_engine_t *ae, uint64_t target_pos,
-                            uint32_t head, uint64_t ring_end) {
-    if (target_pos <= ae->ring_base_pos) {
-        return;
-    }
-    uint64_t capped = (target_pos < ring_end) ? target_pos : ring_end;
-    if (capped <= ae->ring_base_pos) {
-        return;
-    }
+static int ae_advance_tail_locked(bgm4_audio_engine_t *ae, uint64_t target_pos,
+                                  uint32_t *out_prev_free, uint32_t *out_new_free) {
     bgm4_stream_ring_t *r = ae->ring;
-    uint32_t consume = (uint32_t)(capped - ae->ring_base_pos);
+    if (atomic_load_explicit(&r->epoch, memory_order_acquire) != ae->active_epoch ||
+        target_pos <= ae->ring_base_pos) {
+        return 0;
+    }
+    uint32_t head = atomic_load_explicit(&r->head, memory_order_acquire);
     uint32_t tail = atomic_load_explicit(&r->tail, memory_order_relaxed);
     uint32_t prev_used = head - tail;
-    uint32_t prev_free = (prev_used < r->cap) ? (r->cap - prev_used) : 0U;
-
+    if (prev_used > r->cap) {
+        prev_used = r->cap;
+    }
+    uint64_t ring_end = ae->ring_base_pos + (uint64_t)prev_used;
+    uint64_t capped = (target_pos < ring_end) ? target_pos : ring_end;
+    if (capped <= ae->ring_base_pos) {
+        return 0;
+    }
+    uint64_t delta = capped - ae->ring_base_pos;
+    uint32_t consume = (delta > (uint64_t)prev_used) ? prev_used : (uint32_t)delta;
+    if (consume == 0U) {
+        return 0;
+    }
+    uint32_t prev_free = r->cap - prev_used;
     tail += consume;
-    ae->ring_base_pos = capped;
+    ae->ring_base_pos += (uint64_t)consume;
     atomic_store_explicit(&r->tail, tail, memory_order_release);
 
     uint32_t new_used = head - tail;
-    uint32_t new_free = (new_used < r->cap) ? (r->cap - new_used) : 0U;
-    ae_maybe_notify_ring_space(ae, prev_free, new_free);
+    if (new_used > r->cap) {
+        new_used = r->cap;
+    }
+    *out_prev_free = prev_free;
+    *out_new_free = r->cap - new_used;
+    return 1;
 }
 
-static uint64_t ae_bytes_available(const bgm4_audio_engine_t *ae,
-                                   uint32_t *out_head, uint32_t *out_pf,
-                                   uint32_t *out_tail, uint64_t *out_ring_end) {
+static void ae_advance_tail(bgm4_audio_engine_t *ae, uint64_t target_pos) {
+    bgm4_stream_ring_t *r = ae->ring;
+    uint32_t prev_free = 0U;
+    uint32_t new_free = 0U;
+
+    pthread_mutex_lock(&r->wait_mu);
+    int notify = ae_advance_tail_locked(ae, target_pos, &prev_free, &new_free);
+    pthread_mutex_unlock(&r->wait_mu);
+
+    if (notify) {
+        ae_maybe_notify_ring_space(ae, prev_free, new_free);
+    }
+}
+
+static uint64_t ae_bytes_available_locked(const bgm4_audio_engine_t *ae,
+                                          uint32_t *out_head, uint32_t *out_pf,
+                                          uint32_t *out_tail, uint64_t *out_ring_end) {
     const bgm4_stream_ring_t *r = ae->ring;
+    if (atomic_load_explicit(&r->epoch, memory_order_acquire) != ae->active_epoch) {
+        if (out_head) *out_head = 0U;
+        if (out_pf) *out_pf = 0U;
+        if (out_tail) *out_tail = 0U;
+        if (out_ring_end) *out_ring_end = 0ULL;
+        return 0ULL;
+    }
     uint32_t head = atomic_load_explicit(&r->head, memory_order_acquire);
     uint32_t pf = atomic_load_explicit(&r->probe_filled, memory_order_acquire);
     uint32_t tail = atomic_load_explicit(&r->tail, memory_order_relaxed);
-    uint64_t ring_end = ae->ring_base_pos + (uint64_t)(uint32_t)(head - tail);
+    uint32_t used = head - tail;
+    if (used > r->cap) {
+        used = r->cap;
+    }
+    uint64_t ring_end = ae->ring_base_pos + (uint64_t)used;
 
     if (out_head) *out_head = head;
     if (out_pf) *out_pf = pf;
@@ -539,6 +600,16 @@ static uint64_t ae_bytes_available(const bgm4_audio_engine_t *ae,
     return 0ULL;
 }
 
+static uint64_t ae_bytes_available(const bgm4_audio_engine_t *ae,
+                                   uint32_t *out_head, uint32_t *out_pf,
+                                   uint32_t *out_tail, uint64_t *out_ring_end) {
+    bgm4_stream_ring_t *r = ae->ring;
+    pthread_mutex_lock(&r->wait_mu);
+    uint64_t avail = ae_bytes_available_locked(ae, out_head, out_pf, out_tail, out_ring_end);
+    pthread_mutex_unlock(&r->wait_mu);
+    return avail;
+}
+
 static void ae_wait_ring_15ms(bgm4_audio_engine_t *ae, int check_eof) {
     bgm4_stream_ring_t *r = ae->ring;
     struct timespec ts;
@@ -546,7 +617,7 @@ static void ae_wait_ring_15ms(bgm4_audio_engine_t *ae, int check_eof) {
     pthread_mutex_lock(&r->wait_mu);
     if (!ae_is_cancelled(ae)) {
         int eof = check_eof ? atomic_load_explicit(&r->eof, memory_order_acquire) : 0;
-        if (!eof && ae_bytes_available(ae, NULL, NULL, NULL, NULL) == 0ULL) {
+        if (!eof && ae_bytes_available_locked(ae, NULL, NULL, NULL, NULL) == 0ULL) {
             pthread_cond_timedwait(&r->wait_cv, &r->wait_mu, &ts);
         }
     }
@@ -581,8 +652,20 @@ static ma_result audio_engine_on_read(ma_decoder *pDecoder, void *pBufferOut,
 
         uint32_t head = 0U, pf = 0U, tail = 0U;
         uint64_t ring_end = 0ULL;
-        (void)ae_bytes_available(ae, &head, &pf, &tail, &ring_end);
+        uint32_t prev_free = 0U, new_free = 0U;
+        int notify = 0;
         size_t rem = bytesToRead - total_read;
+
+        pthread_mutex_lock(&r->wait_mu);
+        if (atomic_load_explicit(&r->epoch, memory_order_acquire) != ae->active_epoch ||
+            atomic_load_explicit(&r->aborted, memory_order_acquire)) {
+            pthread_mutex_unlock(&r->wait_mu);
+            if (pBytesRead) {
+                *pBytesRead = 0;
+            }
+            return MA_AT_END;
+        }
+        (void)ae_bytes_available_locked(ae, &head, &pf, &tail, &ring_end);
 
         if (ae->stream_pos < (uint64_t)pf) {
             size_t avail = (size_t)((uint64_t)pf - ae->stream_pos);
@@ -591,7 +674,11 @@ static ma_result audio_engine_on_read(ma_decoder *pDecoder, void *pBufferOut,
             ae->stream_pos += (uint64_t)chunk;
             total_read += chunk;
             if (!ae->in_probe) {
-                ae_advance_tail(ae, ae->stream_pos, head, ring_end);
+                notify = ae_advance_tail_locked(ae, ae->stream_pos, &prev_free, &new_free);
+            }
+            pthread_mutex_unlock(&r->wait_mu);
+            if (notify) {
+                ae_maybe_notify_ring_space(ae, prev_free, new_free);
             }
             continue;
         }
@@ -603,21 +690,28 @@ static ma_result audio_engine_on_read(ma_decoder *pDecoder, void *pBufferOut,
             ring_copy_out(r, tail + off, out + total_read, chunk);
             ae->stream_pos += (uint64_t)chunk;
             total_read += chunk;
-            if (!ae->in_probe || (uint32_t)(head - tail) > (r->cap - r->probe_cap)) {
-                ae_advance_tail(ae, ae->stream_pos, head, ring_end);
+            uint32_t used = head - tail;
+            if (used > r->cap) {
+                used = r->cap;
+            }
+            if (!ae->in_probe || used > (r->cap - r->probe_cap)) {
+                notify = ae_advance_tail_locked(ae, ae->stream_pos, &prev_free, &new_free);
+            }
+            pthread_mutex_unlock(&r->wait_mu);
+            if (notify) {
+                ae_maybe_notify_ring_space(ae, prev_free, new_free);
             }
             continue;
         }
 
         if (ae->stream_pos >= (uint64_t)pf && ae->stream_pos < ae->ring_base_pos) {
+            pthread_mutex_unlock(&r->wait_mu);
             return MA_ERROR;
         }
 
-        /* Re-check head/pf after loading eof with acquire so final bytes are never missed. */
-        if (atomic_load_explicit(&r->eof, memory_order_acquire)) {
-            if (ae_bytes_available(ae, &head, &pf, &tail, &ring_end) > 0ULL) {
-                continue;
-            }
+        int eof = atomic_load_explicit(&r->eof, memory_order_acquire);
+        pthread_mutex_unlock(&r->wait_mu);
+        if (eof) {
             break;
         }
 
@@ -654,7 +748,14 @@ static ma_result audio_engine_on_seek(ma_decoder *pDecoder, ma_int64 byteOffset,
     bgm4_stream_ring_t *r = ae->ring;
     uint32_t head = 0U, pf = 0U, tail = 0U;
     uint64_t ring_end = 0ULL;
-    (void)ae_bytes_available(ae, &head, &pf, &tail, &ring_end);
+
+    pthread_mutex_lock(&r->wait_mu);
+    if (atomic_load_explicit(&r->epoch, memory_order_acquire) != ae->active_epoch ||
+        atomic_load_explicit(&r->aborted, memory_order_acquire)) {
+        pthread_mutex_unlock(&r->wait_mu);
+        return MA_BAD_SEEK;
+    }
+    (void)ae_bytes_available_locked(ae, &head, &pf, &tail, &ring_end);
     int eof = atomic_load_explicit(&r->eof, memory_order_acquire);
 
     int64_t target = -1;
@@ -662,70 +763,97 @@ static ma_result audio_engine_on_seek(ma_decoder *pDecoder, ma_int64 byteOffset,
         target = (int64_t)byteOffset;
     } else if (origin == ma_seek_origin_current) {
         if (ae->stream_pos > (uint64_t)INT64_MAX) {
+            pthread_mutex_unlock(&r->wait_mu);
             return MA_BAD_SEEK;
         }
         int64_t cur = (int64_t)ae->stream_pos;
         if ((byteOffset > 0 && cur > INT64_MAX - (int64_t)byteOffset) ||
             (byteOffset < 0 && cur < -(int64_t)byteOffset)) {
+            pthread_mutex_unlock(&r->wait_mu);
             return MA_BAD_SEEK;
         }
         target = cur + (int64_t)byteOffset;
     } else if (origin == ma_seek_origin_end) {
         if (!eof || ring_end > (uint64_t)INT64_MAX) {
+            pthread_mutex_unlock(&r->wait_mu);
             return MA_BAD_SEEK;
         }
         int64_t end = (int64_t)ring_end;
         if ((byteOffset > 0 && end > INT64_MAX - (int64_t)byteOffset) ||
             (byteOffset < 0 && end < -(int64_t)byteOffset)) {
+            pthread_mutex_unlock(&r->wait_mu);
             return MA_BAD_SEEK;
         }
         target = end + (int64_t)byteOffset;
     } else {
+        pthread_mutex_unlock(&r->wait_mu);
         return MA_BAD_SEEK;
     }
 
     if (target < 0) {
+        pthread_mutex_unlock(&r->wait_mu);
         return MA_BAD_SEEK;
     }
     uint64_t utarget = (uint64_t)target;
 
     if (utarget < (uint64_t)pf) {
         ae->stream_pos = utarget;
+        pthread_mutex_unlock(&r->wait_mu);
         return MA_SUCCESS;
     }
     if (utarget >= ae->ring_base_pos && utarget <= ring_end) {
         ae->stream_pos = utarget;
+        pthread_mutex_unlock(&r->wait_mu);
         return MA_SUCCESS;
     }
     if (utarget < ae->ring_base_pos) {
+        pthread_mutex_unlock(&r->wait_mu);
         return MA_BAD_SEEK;
     }
+    pthread_mutex_unlock(&r->wait_mu);
 
     /* Forward seek past buffered data (e.g., large ID3v2 tag skip on stream). */
     while (ae->stream_pos < utarget) {
         if (ae_is_cancelled(ae)) {
             return MA_BAD_SEEK;
         }
-        (void)ae_bytes_available(ae, &head, &pf, &tail, &ring_end);
+        uint32_t prev_free = 0U, new_free = 0U;
+        int notify = 0;
+
+        pthread_mutex_lock(&r->wait_mu);
+        if (atomic_load_explicit(&r->epoch, memory_order_acquire) != ae->active_epoch ||
+            atomic_load_explicit(&r->aborted, memory_order_acquire)) {
+            pthread_mutex_unlock(&r->wait_mu);
+            return MA_BAD_SEEK;
+        }
+        (void)ae_bytes_available_locked(ae, &head, &pf, &tail, &ring_end);
+        uint32_t used = head - tail;
+        if (used > r->cap) {
+            used = r->cap;
+        }
         if (utarget <= ring_end) {
             ae->stream_pos = utarget;
-            if (!ae->in_probe || (uint32_t)(head - tail) > (r->cap - r->probe_cap)) {
-                ae_advance_tail(ae, ae->stream_pos, head, ring_end);
+            if (!ae->in_probe || used > (r->cap - r->probe_cap)) {
+                notify = ae_advance_tail_locked(ae, ae->stream_pos, &prev_free, &new_free);
+            }
+            pthread_mutex_unlock(&r->wait_mu);
+            if (notify) {
+                ae_maybe_notify_ring_space(ae, prev_free, new_free);
             }
             return MA_SUCCESS;
         }
         if (ring_end > ae->stream_pos) {
             ae->stream_pos = ring_end;
-            if (!ae->in_probe || (uint32_t)(head - tail) > (r->cap - r->probe_cap)) {
-                ae_advance_tail(ae, ae->stream_pos, head, ring_end);
+            if (!ae->in_probe || used > (r->cap - r->probe_cap)) {
+                notify = ae_advance_tail_locked(ae, ae->stream_pos, &prev_free, &new_free);
             }
         }
-        if (atomic_load_explicit(&r->eof, memory_order_acquire)) {
-            (void)ae_bytes_available(ae, &head, &pf, &tail, &ring_end);
-            if (utarget <= ring_end) {
-                ae->stream_pos = utarget;
-                return MA_SUCCESS;
-            }
+        int eof_now = atomic_load_explicit(&r->eof, memory_order_acquire);
+        pthread_mutex_unlock(&r->wait_mu);
+        if (notify) {
+            ae_maybe_notify_ring_space(ae, prev_free, new_free);
+        }
+        if (eof_now) {
             return MA_BAD_SEEK;
         }
         ae_wait_ring_15ms(ae, 1);
@@ -815,7 +943,7 @@ static void ae_step_init_decoder(bgm4_audio_engine_t *ae) {
     }
 
     bgm4_stream_ring_t *r = ae->ring;
-    uint32_t avail = stream_ring_used_space(r);
+    uint32_t avail = stream_ring_used_space(r, ae->active_epoch);
     int eof = atomic_load_explicit(&r->eof, memory_order_acquire);
     if (avail < AE_PREBUFFER_BYTES && !eof) {
         ae_emit_grain(ae, ae->silence_buf, BGM4_AUDIO_GRAIN_FRAMES);
@@ -851,10 +979,7 @@ static void ae_step_init_decoder(bgm4_audio_engine_t *ae) {
     ae->decoder_open = 1;
     ae->in_probe = 0;
 
-    uint32_t head = 0U, pf = 0U, tail = 0U;
-    uint64_t ring_end = 0ULL;
-    (void)ae_bytes_available(ae, &head, &pf, &tail, &ring_end);
-    ae_advance_tail(ae, ae->stream_pos, head, ring_end);
+    ae_advance_tail(ae, ae->stream_pos);
 
     if (ae->ctx && !atomic_load_explicit(&ae->paused, memory_order_acquire)) {
         bgm4_queue_state_t *qs = bgm4_daemon_queue(ae->ctx);
@@ -1043,9 +1168,19 @@ void audio_engine_destroy(bgm4_audio_engine_t *ae) {
     if (!ae) {
         return;
     }
+    if (ae->join_timed_out) {
+        bgm4_log(BGM4_LOG_WARN,
+                 "audio_engine: previous join timed out; skipping destroy to avoid UAF");
+        return;
+    }
     if (ae->started) {
         audio_engine_request_stop(ae);
-        (void)audio_engine_join(ae, 2000U);
+        int jrc = audio_engine_join(ae, 2000U);
+        if (jrc != 0 || ae->join_timed_out) {
+            bgm4_log(BGM4_LOG_WARN,
+                     "audio_engine: join failed (%d); skipping destroy to avoid UAF", jrc);
+            return;
+        }
     }
     ae_close_decoder(ae);
     pthread_cond_destroy(&ae->cmd_cv);
@@ -1106,6 +1241,7 @@ int audio_engine_join(bgm4_audio_engine_t *ae, uint32_t timeout_ms) {
         } else {
             int rc = pthread_cond_timedwait(&ae->state_cv, &ae->state_mu, &ts);
             if (rc == ETIMEDOUT && !atomic_load_explicit(&ae->thread_done, memory_order_acquire)) {
+                ae->join_timed_out = 1;
                 pthread_mutex_unlock(&ae->state_mu);
                 return -ETIMEDOUT;
             }
@@ -1113,7 +1249,11 @@ int audio_engine_join(bgm4_audio_engine_t *ae, uint32_t timeout_ms) {
     }
     pthread_mutex_unlock(&ae->state_mu);
 
-    pthread_join(ae->thread, NULL);
+    int jrc = pthread_join(ae->thread, NULL);
+    if (jrc != 0) {
+        return -jrc;
+    }
+    ae->join_timed_out = 0;
     ae->started = 0;
     return 0;
 }
