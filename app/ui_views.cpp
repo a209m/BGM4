@@ -672,14 +672,21 @@ static void render_queue(bgm4_ui_state_t *ui, float width, float height) {
                            "Queue is empty. Add tracks from Library or Discover.");
     } else {
         float row_w = width - 48.0f;
-        for (uint32_t i = 0; i < ui->queue_count; ++i) {
-            bool sel = (static_cast<int>(i) == ui->selected_row);
-            bool act = (static_cast<int>(i) == ui->state.current_index);
-            draw_track_row(static_cast<int>(i), &ui->queue[i], sel, act,
-                           source_label(ui->queue[i].source),
-                           BGM4_COL_TEXT_MUTED_HEX, row_w);
-            if (sel) {
-                ImGui::SetScrollHereY(0.5f);
+        ImGuiListClipper clipper;
+        clipper.Begin(static_cast<int>(ui->queue_count));
+        if (ui->selected_row >= 0 && ui->selected_row < static_cast<int>(ui->queue_count)) {
+            clipper.IncludeItemByIndex(ui->selected_row);
+        }
+        while (clipper.Step()) {
+            for (int idx = clipper.DisplayStart; idx < clipper.DisplayEnd; ++idx) {
+                bool sel = (idx == ui->selected_row);
+                bool act = (idx == ui->state.current_index);
+                draw_track_row(idx, &ui->queue[idx], sel, act,
+                               source_label(ui->queue[idx].source),
+                               BGM4_COL_TEXT_MUTED_HEX, row_w);
+                if (sel) {
+                    ImGui::SetScrollHereY(0.5f);
+                }
             }
         }
     }
@@ -775,14 +782,21 @@ static void render_library(bgm4_ui_state_t *ui, float width, float height) {
                            "No local or USB0 tracks indexed yet.");
     } else {
         float row_w = list_w - 48.0f;
-        for (uint32_t i = 0; i < ui->library_count; ++i) {
-            bool sel = (static_cast<int>(i) == ui->selected_row);
-            const char *badge = ui->library[i].cached ? "CACHED" : "USB0";
-            uint32_t bcol = ui->library[i].cached ? BGM4_COL_STATUS_OK_HEX : BGM4_COL_TEXT_MUTED_HEX;
-            draw_track_row(static_cast<int>(i), &ui->library[i], sel, false,
-                           badge, bcol, row_w);
-            if (sel) {
-                ImGui::SetScrollHereY(0.5f);
+        ImGuiListClipper clipper;
+        clipper.Begin(static_cast<int>(ui->library_count));
+        if (ui->selected_row >= 0 && ui->selected_row < static_cast<int>(ui->library_count)) {
+            clipper.IncludeItemByIndex(ui->selected_row);
+        }
+        while (clipper.Step()) {
+            for (int idx = clipper.DisplayStart; idx < clipper.DisplayEnd; ++idx) {
+                bool sel = (idx == ui->selected_row);
+                const char *badge = ui->library[idx].cached ? "CACHED" : "USB0";
+                uint32_t bcol = ui->library[idx].cached ? BGM4_COL_STATUS_OK_HEX : BGM4_COL_TEXT_MUTED_HEX;
+                draw_track_row(idx, &ui->library[idx], sel, false,
+                               badge, bcol, row_w);
+                if (sel) {
+                    ImGui::SetScrollHereY(0.5f);
+                }
             }
         }
     }
@@ -826,15 +840,22 @@ static void render_discover(bgm4_ui_state_t *ui, float width, float height) {
                            "No preset stations in config.json.");
     } else {
         float row_w = width - 48.0f;
-        for (uint32_t i = 0; i < ui->config.station_count; ++i) {
-            bgm4_track_t st_tr;
-            make_station_track(&ui->config.stations[i], i, &st_tr);
-            copy_str(st_tr.artist, sizeof(st_tr.artist), ui->config.stations[i].url);
-            bool sel = (static_cast<int>(i) == ui->selected_row);
-            draw_track_row(static_cast<int>(i), &st_tr, sel, false,
-                           "ICY", BGM4_COL_ACCENT_HEX, row_w);
-            if (sel) {
-                ImGui::SetScrollHereY(0.5f);
+        ImGuiListClipper clipper;
+        clipper.Begin(static_cast<int>(ui->config.station_count));
+        if (ui->selected_row >= 0 && ui->selected_row < static_cast<int>(ui->config.station_count)) {
+            clipper.IncludeItemByIndex(ui->selected_row);
+        }
+        while (clipper.Step()) {
+            for (int idx = clipper.DisplayStart; idx < clipper.DisplayEnd; ++idx) {
+                bgm4_track_t st_tr;
+                make_station_track(&ui->config.stations[idx], static_cast<uint32_t>(idx), &st_tr);
+                copy_str(st_tr.artist, sizeof(st_tr.artist), ui->config.stations[idx].url);
+                bool sel = (idx == ui->selected_row);
+                draw_track_row(idx, &st_tr, sel, false,
+                               "ICY", BGM4_COL_ACCENT_HEX, row_w);
+                if (sel) {
+                    ImGui::SetScrollHereY(0.5f);
+                }
             }
         }
     }
@@ -863,21 +884,28 @@ static void render_bookmarks(bgm4_ui_state_t *ui, float width, float height) {
                            "No bookmarks yet. Press [R3] during playback to save position.");
     } else {
         float row_w = width - 48.0f;
-        for (uint32_t i = 0; i < ui->config.bookmark_count; ++i) {
-            bgm4_track_t tr;
-            memset(&tr, 0, sizeof(tr));
-            copy_str(tr.id, sizeof(tr.id), ui->config.bookmarks[i].track_id);
-            copy_str(tr.title, sizeof(tr.title),
-                     ui->config.bookmarks[i].title[0]
-                         ? ui->config.bookmarks[i].title
-                         : ui->config.bookmarks[i].track_id);
-            copy_str(tr.artist, sizeof(tr.artist), ui->config.bookmarks[i].track_id);
-            tr.duration_ms = ui->config.bookmarks[i].position_ms;
-            bool sel = (static_cast<int>(i) == ui->selected_row);
-            draw_track_row(static_cast<int>(i), &tr, sel, false,
-                           "BOOKMARK", BGM4_COL_ACCENT_HEX, row_w);
-            if (sel) {
-                ImGui::SetScrollHereY(0.5f);
+        ImGuiListClipper clipper;
+        clipper.Begin(static_cast<int>(ui->config.bookmark_count));
+        if (ui->selected_row >= 0 && ui->selected_row < static_cast<int>(ui->config.bookmark_count)) {
+            clipper.IncludeItemByIndex(ui->selected_row);
+        }
+        while (clipper.Step()) {
+            for (int idx = clipper.DisplayStart; idx < clipper.DisplayEnd; ++idx) {
+                bgm4_track_t tr;
+                memset(&tr, 0, sizeof(tr));
+                copy_str(tr.id, sizeof(tr.id), ui->config.bookmarks[idx].track_id);
+                copy_str(tr.title, sizeof(tr.title),
+                         ui->config.bookmarks[idx].title[0]
+                             ? ui->config.bookmarks[idx].title
+                             : ui->config.bookmarks[idx].track_id);
+                copy_str(tr.artist, sizeof(tr.artist), ui->config.bookmarks[idx].track_id);
+                tr.duration_ms = ui->config.bookmarks[idx].position_ms;
+                bool sel = (idx == ui->selected_row);
+                draw_track_row(idx, &tr, sel, false,
+                               "BOOKMARK", BGM4_COL_ACCENT_HEX, row_w);
+                if (sel) {
+                    ImGui::SetScrollHereY(0.5f);
+                }
             }
         }
     }
@@ -946,14 +974,21 @@ static void render_offline(bgm4_ui_state_t *ui, float width, float height) {
                            "No tracks available to enqueue.");
     } else {
         float row_w = width - 48.0f;
-        for (uint32_t i = 0; i < count; ++i) {
-            bool sel = (static_cast<int>(i) == ui->selected_row);
-            const char *badge = src[i].cached ? "CACHED" : "PENDING";
-            uint32_t bcol = src[i].cached ? BGM4_COL_STATUS_OK_HEX : BGM4_COL_TEXT_MUTED_HEX;
-            draw_track_row(static_cast<int>(i), &src[i], sel, false,
-                           badge, bcol, row_w);
-            if (sel) {
-                ImGui::SetScrollHereY(0.5f);
+        ImGuiListClipper clipper;
+        clipper.Begin(static_cast<int>(count));
+        if (ui->selected_row >= 0 && ui->selected_row < static_cast<int>(count)) {
+            clipper.IncludeItemByIndex(ui->selected_row);
+        }
+        while (clipper.Step()) {
+            for (int idx = clipper.DisplayStart; idx < clipper.DisplayEnd; ++idx) {
+                bool sel = (idx == ui->selected_row);
+                const char *badge = src[idx].cached ? "CACHED" : "PENDING";
+                uint32_t bcol = src[idx].cached ? BGM4_COL_STATUS_OK_HEX : BGM4_COL_TEXT_MUTED_HEX;
+                draw_track_row(idx, &src[idx], sel, false,
+                               badge, bcol, row_w);
+                if (sel) {
+                    ImGui::SetScrollHereY(0.5f);
+                }
             }
         }
     }
@@ -1258,9 +1293,7 @@ extern "C" void bgm4_ui_sync_from_clients(bgm4_ui_state_t *ui, bgm4_ipc_client_t
         } else {
             uint64_t cli_crev = ipc_client_get_config_rev(cli);
             if (!ui->has_synced_config || cli_crev != ui->synced_config_rev) {
-                bgm4_config_t cfg;
-                if (ipc_client_get_config(cli, &cfg) == 0) {
-                    ui->config = cfg;
+                if (ipc_client_get_config(cli, &ui->config) == 0) {
                     ui->synced_config_rev = cli_crev;
                     ui->has_synced_config = 1;
                     ui->dirty = 1;
@@ -1584,8 +1617,10 @@ extern "C" int bgm4_ui_handle_input(bgm4_ui_state_t *ui, const bgm4_input_t *in,
                 if (ui->selected_row >= 0 &&
                     static_cast<uint32_t>(ui->selected_row) < ui->config.bookmark_count) {
                     const bgm4_bookmark_t *bm = &ui->config.bookmarks[ui->selected_row];
+                    bool found = false;
                     for (uint32_t i = 0; i < ui->queue_count; ++i) {
                         if (strcmp(ui->queue[i].id, bm->track_id) == 0) {
+                            found = true;
                             ui->state.current_index = static_cast<int>(i);
                             if (cli) {
                                 snprintf(payload, sizeof(payload), "{\"%s\":%u}",
@@ -1595,9 +1630,13 @@ extern "C" int bgm4_ui_handle_input(bgm4_ui_state_t *ui, const bgm4_input_t *in,
                             break;
                         }
                     }
-                    ui->state.position_ms = bm->position_ms;
-                    post_seek(cli, bm->position_ms, bm->track_id);
-                    set_toast(ui, "Jumped to bookmark");
+                    if (found) {
+                        ui->state.position_ms = bm->position_ms;
+                        post_seek(cli, bm->position_ms, bm->track_id);
+                        set_toast(ui, "Jumped to bookmark");
+                    } else {
+                        set_toast(ui, "Bookmarked track not in queue");
+                    }
                 }
                 break;
             case BGM4_VIEW_OFFLINE: {

@@ -6,7 +6,7 @@ INCLUDES := -I. -isystem third_party -Ithird_party/imgui \
             -Ithird_party/sdl2/host_shim \
             -Ithird_party/curl_mbedtls/host_shim
 
-DEFINES := -DBGM4_HOST_TEST
+DEFINES := -DBGM4_HOST_TEST -DCJSON_NESTING_LIMIT=16
 WARN_FLAGS := -Wall -Wextra -Werror
 
 ASAN_FLAGS := -fsanitize=address,undefined -fno-omit-frame-pointer -g -O1

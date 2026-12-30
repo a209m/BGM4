@@ -3,6 +3,7 @@
 #include "companion/companion_internal.h"
 #include "common/atomic_file.h"
 #include "common/paths.h"
+#include "common/subsonic_auth.h"
 #include "cJSON.h"
 
 #include <ctype.h>
@@ -28,6 +29,7 @@ struct bgm4_queue_state {
     int used_flex;
     pthread_mutex_t mu;
     pthread_mutex_t flush_mu;
+    pthread_mutex_t export_mu;
     uint64_t last_flushed_rev;
     bgm4_playback_state_t state;
     bgm4_track_t tracks[BGM4_QUEUE_MAX_TRACKS];
@@ -695,6 +697,13 @@ static void parse_track_obj(const cJSON *obj, bgm4_track_t *t) {
     }
 }
 
+static void wipe_json_password(cJSON *root) {
+    cJSON *pass = cJSON_GetObjectItemCaseSensitive(root, BGM4_JSON_SUBSONIC_PASS);
+    if (cJSON_IsString(pass) && pass->valuestring) {
+        bgm4_secure_zero(pass->valuestring, strlen(pass->valuestring));
+    }
+}
+
 static int write_config_snapshot(const bgm4_config_t *cfg) {
     cJSON *root = cJSON_CreateObject();
     if (!root) {
@@ -712,6 +721,7 @@ static int write_config_snapshot(const bgm4_config_t *cfg) {
         cJSON_Delete(stations);
         cJSON_Delete(bookmarks);
         cJSON_Delete(pinned);
+        wipe_json_password(root);
         cJSON_Delete(root);
         return -ENOMEM;
     }
@@ -743,11 +753,14 @@ static int write_config_snapshot(const bgm4_config_t *cfg) {
     }
 
     char *text = cJSON_PrintUnformatted(root);
+    wipe_json_password(root);
     cJSON_Delete(root);
     if (!text) {
         return -ENOMEM;
     }
-    int rc = bgm4_atomic_write_file(BGM4_CONFIG_PATH, text, strlen(text), 0600);
+    size_t text_len = strlen(text);
+    int rc = bgm4_atomic_write_file(BGM4_CONFIG_PATH, text, text_len, 0600);
+    bgm4_secure_zero(text, text_len);
     cJSON_free(text);
     return rc;
 }
@@ -763,14 +776,17 @@ static void load_config_file(bgm4_queue_state_t *qs) {
         return;
     }
     cJSON *root = cJSON_ParseWithLength(buf, len);
+    bgm4_secure_zero(buf, len);
     free(buf);
     if (!cJSON_IsObject(root)) {
+        wipe_json_password(root);
         cJSON_Delete(root);
         bgm4_log(BGM4_LOG_WARN, "config.json invalid JSON, using defaults");
         return;
     }
     int ver = json_get_int(root, BGM4_JSON_SCHEMA_VERSION, 0);
     if (ver != BGM4_SCHEMA_VERSION) {
+        wipe_json_password(root);
         cJSON_Delete(root);
         bgm4_log(BGM4_LOG_WARN, "config.json schema_version=%d unsupported", ver);
         return;
@@ -778,6 +794,7 @@ static void load_config_file(bgm4_queue_state_t *qs) {
 
     bgm4_config_t *cfg = (bgm4_config_t *)calloc(1, sizeof(*cfg));
     if (!cfg) {
+        wipe_json_password(root);
         cJSON_Delete(root);
         return;
     }
@@ -818,19 +835,88 @@ static void load_config_file(bgm4_queue_state_t *qs) {
             json_copy_str(it, BGM4_JSON_NAME, p->name, sizeof(p->name));
         }
     }
+    wipe_json_password(root);
     cJSON_Delete(root);
 
     pthread_mutex_lock(&qs->mu);
     qs->config = *cfg;
     qs->state.state_rev++;
     pthread_mutex_unlock(&qs->mu);
+    bgm4_secure_zero(cfg, sizeof(*cfg));
     free(cfg);
+}
+
+#ifndef O_NOFOLLOW
+#ifdef __ORBIS__
+#define O_NOFOLLOW 0x0100
+#else
+#define O_NOFOLLOW 0
+#endif
+#endif
+
+static int read_file_bounded_tracked(const char *path, size_t max_bytes,
+                                     char **out_buf, size_t *out_len) {
+    if (!path || path[0] != '/' || !out_buf) {
+        return -EINVAL;
+    }
+    *out_buf = NULL;
+    if (out_len) {
+        *out_len = 0;
+    }
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) {
+        return -errno;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        int err = -errno;
+        close(fd);
+        return err;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        close(fd);
+        return -EINVAL;
+    }
+    if (st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)max_bytes) {
+        close(fd);
+        return -EFBIG;
+    }
+    size_t sz = (size_t)st.st_size;
+    char *buf = (char *)bgm4_tracked_alloc(sz + 1U);
+    if (!buf) {
+        close(fd);
+        return -ENOMEM;
+    }
+    size_t total = 0;
+    while (total < sz) {
+        ssize_t r = read(fd, buf + total, sz - total);
+        if (r < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            int err = -errno;
+            bgm4_tracked_free(buf);
+            close(fd);
+            return err;
+        }
+        if (r == 0) {
+            break;
+        }
+        total += (size_t)r;
+    }
+    close(fd);
+    buf[total] = '\0';
+    *out_buf = buf;
+    if (out_len) {
+        *out_len = total;
+    }
+    return 0;
 }
 
 static void load_state_file(bgm4_queue_state_t *qs) {
     char *buf = NULL;
     size_t len = 0;
-    int rc = bgm4_read_file_bounded(BGM4_STATE_PATH, BGM4_STATE_MAX_FILE_BYTES, &buf, &len);
+    int rc = read_file_bounded_tracked(BGM4_STATE_PATH, BGM4_STATE_MAX_FILE_BYTES, &buf, &len);
     if (rc != 0) {
         if (rc != -ENOENT) {
             bgm4_log(BGM4_LOG_WARN, "state load failed: %d", rc);
@@ -838,7 +924,7 @@ static void load_state_file(bgm4_queue_state_t *qs) {
         return;
     }
     cJSON *root = cJSON_ParseWithLength(buf, len);
-    free(buf);
+    bgm4_tracked_free(buf);
     if (!cJSON_IsObject(root)) {
         cJSON_Delete(root);
         bgm4_log(BGM4_LOG_WARN, "state.json invalid JSON, starting clean");
@@ -853,13 +939,14 @@ static void load_state_file(bgm4_queue_state_t *qs) {
 
     const cJSON *tracks = cJSON_GetObjectItemCaseSensitive(root, BGM4_JSON_TRACKS);
     bgm4_track_t *loaded = NULL;
+    int loaded_flex = 0;
     uint32_t loaded_count = 0;
     if (cJSON_IsArray(tracks)) {
         int total = cJSON_GetArraySize(tracks);
         if (total > 0) {
             uint32_t cap = (uint32_t)total;
             if (cap > BGM4_QUEUE_MAX_TRACKS) cap = BGM4_QUEUE_MAX_TRACKS;
-            loaded = (bgm4_track_t *)calloc(cap, sizeof(*loaded));
+            loaded = (bgm4_track_t *)qs_calloc(cap, sizeof(*loaded), &loaded_flex);
             if (loaded) {
                 const cJSON *it = NULL;
                 cJSON_ArrayForEach(it, tracks) {
@@ -912,7 +999,7 @@ static void load_state_file(bgm4_queue_state_t *qs) {
     sync_now_playing_locked(qs);
     pthread_mutex_unlock(&qs->mu);
 
-    free(loaded);
+    qs_free(loaded, loaded_flex);
     cJSON_Delete(root);
 }
 
@@ -1029,6 +1116,12 @@ bgm4_queue_state_t *queue_state_create(void) {
         qs_free(qs, used_flex);
         return NULL;
     }
+    if (pthread_mutex_init(&qs->export_mu, NULL) != 0) {
+        pthread_mutex_destroy(&qs->flush_mu);
+        pthread_mutex_destroy(&qs->mu);
+        qs_free(qs, used_flex);
+        return NULL;
+    }
     uint64_t now = monotonic_ms();
     qs->state.schema_version = BGM4_SCHEMA_VERSION;
     qs->state.state_rev = 1;
@@ -1051,6 +1144,8 @@ void queue_state_destroy(bgm4_queue_state_t *qs) {
         return;
     }
     int used_flex = qs->used_flex;
+    bgm4_secure_zero(&qs->config, sizeof(qs->config));
+    pthread_mutex_destroy(&qs->export_mu);
     pthread_mutex_destroy(&qs->flush_mu);
     pthread_mutex_destroy(&qs->mu);
     qs_free(qs, used_flex);
@@ -1070,7 +1165,8 @@ int queue_state_flush_if_dirty(bgm4_queue_state_t *qs, int force) {
     if (!qs) {
         return -EINVAL;
     }
-    /* Serialize disk writes so T1 and T4 never collide on state.json.tmp or regress rev. */
+    /* Serialize exports/disk writes (lock order: export_mu -> flush_mu -> mu). */
+    pthread_mutex_lock(&qs->export_mu);
     pthread_mutex_lock(&qs->flush_mu);
     uint64_t now = monotonic_ms();
 
@@ -1078,12 +1174,14 @@ int queue_state_flush_if_dirty(bgm4_queue_state_t *qs, int force) {
     if (!qs->dirty_state) {
         pthread_mutex_unlock(&qs->mu);
         pthread_mutex_unlock(&qs->flush_mu);
+        pthread_mutex_unlock(&qs->export_mu);
         return 0;
     }
     if (!force && (now < qs->dirty_since_ms ||
                    (now - qs->dirty_since_ms) < BGM4_STATE_FLUSH_DEBOUNCE_MS)) {
         pthread_mutex_unlock(&qs->mu);
         pthread_mutex_unlock(&qs->flush_mu);
+        pthread_mutex_unlock(&qs->export_mu);
         return 0;
     }
     if (qs->state.state_rev <= qs->last_flushed_rev && !force) {
@@ -1091,6 +1189,7 @@ int queue_state_flush_if_dirty(bgm4_queue_state_t *qs, int force) {
         qs->dirty_since_ms = 0;
         pthread_mutex_unlock(&qs->mu);
         pthread_mutex_unlock(&qs->flush_mu);
+        pthread_mutex_unlock(&qs->export_mu);
         return 0;
     }
     uint64_t snap_rev = qs->state.state_rev;
@@ -1101,6 +1200,7 @@ int queue_state_flush_if_dirty(bgm4_queue_state_t *qs, int force) {
     if (sb.overflow || sb.len == SIZE_MAX) {
         pthread_mutex_unlock(&qs->mu);
         pthread_mutex_unlock(&qs->flush_mu);
+        pthread_mutex_unlock(&qs->export_mu);
         return -EFBIG;
     }
     int buf_used_flex = 0;
@@ -1108,6 +1208,7 @@ int queue_state_flush_if_dirty(bgm4_queue_state_t *qs, int force) {
     if (!text) {
         pthread_mutex_unlock(&qs->mu);
         pthread_mutex_unlock(&qs->flush_mu);
+        pthread_mutex_unlock(&qs->export_mu);
         return -ENOMEM;
     }
     size_t text_len = sb.len;
@@ -1138,6 +1239,7 @@ int queue_state_flush_if_dirty(bgm4_queue_state_t *qs, int force) {
     }
     pthread_mutex_unlock(&qs->mu);
     pthread_mutex_unlock(&qs->flush_mu);
+    pthread_mutex_unlock(&qs->export_mu);
     return rc;
 }
 
@@ -1265,7 +1367,10 @@ int queue_state_append(bgm4_queue_state_t *qs, const bgm4_track_t *tracks, uint3
     return 0;
 }
 
-int queue_state_remove(bgm4_queue_state_t *qs, int index) {
+int queue_state_remove(bgm4_queue_state_t *qs, int index, int *out_removed_current) {
+    if (out_removed_current) {
+        *out_removed_current = 0;
+    }
     if (!qs || index < 0) {
         return -EINVAL;
     }
@@ -1274,6 +1379,7 @@ int queue_state_remove(bgm4_queue_state_t *qs, int index) {
         pthread_mutex_unlock(&qs->mu);
         return -EINVAL;
     }
+    int removed_current = (qs->state.current_index == index) ? 1 : 0;
     uint32_t rm = (uint32_t)index;
     if (rm + 1 < qs->count) {
         memmove(&qs->tracks[rm], &qs->tracks[rm + 1], (qs->count - rm - 1) * sizeof(*qs->tracks));
@@ -1312,6 +1418,9 @@ int queue_state_remove(bgm4_queue_state_t *qs, int index) {
     qs->state.queue_rev++;
     mark_dirty_locked(qs);
     pthread_mutex_unlock(&qs->mu);
+    if (out_removed_current) {
+        *out_removed_current = removed_current;
+    }
     return 0;
 }
 
@@ -1687,12 +1796,14 @@ int queue_state_export_queue_http(bgm4_queue_state_t *qs,
     if (!qs || !out_resp || !out_len) {
         return -EINVAL;
     }
+    pthread_mutex_lock(&qs->export_mu);
     pthread_mutex_lock(&qs->mu);
     int rc = bgm4_serialize_tracks_http_response(qs->tracks, qs->count,
                                                  qs->state.server_boot_id, 1,
                                                  qs->state.queue_rev,
                                                  out_resp, out_len, out_used_flex);
     pthread_mutex_unlock(&qs->mu);
+    pthread_mutex_unlock(&qs->export_mu);
     return rc;
 }
 
@@ -1723,7 +1834,7 @@ int queue_state_get_config(bgm4_queue_state_t *qs, bgm4_config_t *out, int inclu
     out->has_password = qs->config.subsonic_pass[0] != '\0' ? 1 : 0;
     pthread_mutex_unlock(&qs->mu);
     if (!include_password) {
-        memset(out->subsonic_pass, 0, sizeof(out->subsonic_pass));
+        bgm4_secure_zero(out->subsonic_pass, sizeof(out->subsonic_pass));
     }
     return 0;
 }
@@ -1771,6 +1882,7 @@ int queue_state_update_config(bgm4_queue_state_t *qs, const bgm4_config_t *cfg, 
     pthread_mutex_unlock(&qs->mu);
 
     int rc = write_config_snapshot(snap);
+    bgm4_secure_zero(snap, sizeof(*snap));
     free(snap);
     return rc;
 }

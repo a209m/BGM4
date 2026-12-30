@@ -63,6 +63,7 @@ typedef struct {
     uint64_t cancel_gen;
     char content_type[128];
     int content_type_bad;
+    int content_type_generic;
     uint8_t sniff_buf[512];
     size_t sniff_len;
     int sniff_done;
@@ -231,6 +232,22 @@ static int is_bad_content_type(const char *raw) {
     return 1;
 }
 
+static int is_generic_content_type(const char *raw) {
+    if (!raw) return 1;
+    while (*raw == ' ' || *raw == '\t') raw++;
+    if (*raw == '\0') return 1;
+    char mime[64];
+    size_t len = 0;
+    while (raw[len] != '\0' && raw[len] != ';' && raw[len] != ' ' &&
+           raw[len] != '\t' && raw[len] != '\r' && raw[len] != '\n') {
+        if (len + 1U >= sizeof(mime)) return 0;
+        mime[len] = (char)tolower((unsigned char)raw[len]);
+        len++;
+    }
+    mime[len] = '\0';
+    return (len == 0 || strcmp(mime, "application/octet-stream") == 0);
+}
+
 static int ci_starts_with(const uint8_t *buf, size_t len, const char *prefix) {
     size_t plen = strlen(prefix);
     if (len < plen) return 0;
@@ -253,7 +270,7 @@ static int ci_contains(const uint8_t *hay, size_t hlen, const char *needle) {
     return 0;
 }
 
-static int is_bad_payload_prefix(const uint8_t *buf, size_t len) {
+static int is_bad_payload_prefix(const uint8_t *buf, size_t len, int generic_ct) {
     size_t start = 0;
     if (len >= 3U && buf[0] == 0xEFU && buf[1] == 0xBBU && buf[2] == 0xBFU) {
         start = 3U;
@@ -265,6 +282,9 @@ static int is_bad_payload_prefix(const uint8_t *buf, size_t len) {
     if (start >= len) return 0;
     const uint8_t *p = buf + start;
     size_t rem = len - start;
+    if (generic_ct && (p[0] == '{' || p[0] == '<')) {
+        return 1;
+    }
     if (p[0] == '<') {
         if (ci_starts_with(p, rem, "<subsonic-response") ||
             ci_starts_with(p, rem, "<?xml") ||
@@ -291,6 +311,7 @@ static size_t dl_header_cb(char *ptr, size_t size, size_t nmemb, void *userdata)
     if (total >= 5U && strncasecmp(ptr, "HTTP/", 5) == 0) {
         ctx->content_type[0] = '\0';
         ctx->content_type_bad = 0;
+        ctx->content_type_generic = 1;
         ctx->sniff_len = 0;
         ctx->sniff_done = 0;
     } else if (total >= 13U && strncasecmp(ptr, "Content-Type:", 13) == 0) {
@@ -305,6 +326,7 @@ static size_t dl_header_cb(char *ptr, size_t size, size_t nmemb, void *userdata)
         if (cpy > 0) memcpy(ctx->content_type, ptr + off, cpy);
         ctx->content_type[cpy] = '\0';
         ctx->content_type_bad = is_bad_content_type(ctx->content_type);
+        ctx->content_type_generic = is_generic_content_type(ctx->content_type);
     }
     return total;
 }
@@ -332,7 +354,7 @@ static size_t dl_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) 
         size_t take = (total < space) ? total : space;
         memcpy(ctx->sniff_buf + ctx->sniff_len, ptr, take);
         ctx->sniff_len += take;
-        if (is_bad_payload_prefix(ctx->sniff_buf, ctx->sniff_len)) {
+        if (is_bad_payload_prefix(ctx->sniff_buf, ctx->sniff_len, ctx->content_type_generic)) {
             ctx->write_err = -EPROTO;
             copy_str(ctx->reject_reason, sizeof(ctx->reject_reason),
                      "server returned error payload");
@@ -366,15 +388,13 @@ static size_t dl_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) 
 
 static int dl_xfer_cb(void *clientp, int64_t dltotal, int64_t dlnow,
                       int64_t ultotal, int64_t ulnow) {
+    (void)dlnow;
     (void)ultotal;
     (void)ulnow;
     dl_xfer_ctx_t *ctx = (dl_xfer_ctx_t *)clientp;
     if (!ctx || !ctx->dl) return 1;
     pthread_mutex_lock(&ctx->dl->mu);
     if (dltotal > 0) ctx->dl->snap.bytes_total = (uint64_t)dltotal;
-    if (dlnow > 0 && (uint64_t)dlnow > ctx->dl->snap.bytes_done) {
-        ctx->dl->snap.bytes_done = (uint64_t)dlnow;
-    }
     pthread_mutex_unlock(&ctx->dl->mu);
     if (atomic_load_explicit(&ctx->dl->cancel_gen, memory_order_acquire) != ctx->cancel_gen ||
         atomic_load_explicit(&ctx->dl->stop_requested, memory_order_acquire)) {
@@ -556,6 +576,7 @@ int offline_dl_download_one_sync(bgm4_offline_dl_t *dl, const bgm4_track_t *trac
     xctx.dl = dl;
     xctx.fd = fd;
     xctx.cancel_gen = my_cancel_gen;
+    xctx.content_type_generic = 1;
 
     char errbuf[CURL_ERROR_SIZE];
     errbuf[0] = '\0';
@@ -627,6 +648,7 @@ int offline_dl_download_one_sync(bgm4_offline_dl_t *dl, const bgm4_track_t *trac
     DL_SETOPT(curl, CURLOPT_CONNECTTIMEOUT_MS, 5000L);
     DL_SETOPT(curl, CURLOPT_LOW_SPEED_LIMIT, 1024L);
     DL_SETOPT(curl, CURLOPT_LOW_SPEED_TIME, 30L);
+    DL_SETOPT(curl, CURLOPT_TIMEOUT, 1800L);
 
 #undef DL_SETOPT
 
@@ -710,7 +732,7 @@ int offline_dl_download_one_sync(bgm4_offline_dl_t *dl, const bgm4_track_t *trac
     }
 #endif
     if (!xctx.sniff_done && xctx.sniff_len > 0 &&
-        is_bad_payload_prefix(xctx.sniff_buf, xctx.sniff_len)) {
+        is_bad_payload_prefix(xctx.sniff_buf, xctx.sniff_len, xctx.content_type_generic)) {
         close(fd);
         unlink(part_path);
         record_dl_failure(dl, BGM4_DL_ERROR, "server returned error payload");
@@ -754,6 +776,7 @@ int offline_dl_download_one_sync(bgm4_offline_dl_t *dl, const bgm4_track_t *trac
     if (out_local_path && out_sz > 0) {
         copy_str(out_local_path, out_sz, final_path);
     }
+    notify_companion_cached(dl, track, final_path, xctx.bytes_written);
     pthread_mutex_lock(&dl->mu);
     dl->snap.status = BGM4_DL_DONE;
     dl->snap.bytes_done = xctx.bytes_written;
@@ -763,8 +786,6 @@ int offline_dl_download_one_sync(bgm4_offline_dl_t *dl, const bgm4_track_t *trac
     dl->snap.completed_count++;
     dl->snap.last_error[0] = '\0';
     pthread_mutex_unlock(&dl->mu);
-
-    notify_companion_cached(dl, track, final_path, xctx.bytes_written);
     return 0;
 
 fail_setopt:

@@ -556,6 +556,10 @@ int main(void) {
                                "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n",
                                (const uint8_t *)fake_mp3, strlen(fake_mp3),
                                200, 8, 0, CURLE_OK) == 0);
+    assert(mock_curl_add_route("octjson.example",
+                               "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\r\n",
+                               (const uint8_t *)"{\"err\":1}", 9,
+                               200, 9, 0, CURLE_OK) == 0);
     bgm4_track_t extra_dl;
     memset(&extra_dl, 0, sizeof(extra_dl));
     extra_dl.source = BGM4_SOURCE_SUBSONIC;
@@ -572,6 +576,10 @@ int main(void) {
     strcpy(extra_dl.id, "bad_trunc");
     strcpy(extra_dl.url, "https://trunc.example/c.mp3");
     assert(offline_dl_download_one_sync(dl, &extra_dl, out_local, sizeof(out_local)) == -EIO);
+    assert(out_local[0] == '\0');
+    strcpy(extra_dl.id, "bad_octjson");
+    strcpy(extra_dl.url, "https://octjson.example/e.mp3");
+    assert(offline_dl_download_one_sync(dl, &extra_dl, out_local, sizeof(out_local)) == -EPROTO);
     assert(out_local[0] == '\0');
     assert(offline_dl_sweep_stale_parts(bgm4_path_cache()) == 0);
 
@@ -651,9 +659,29 @@ int main(void) {
     free(big_req);
     free(big_q);
 
-    /* 8e. CRLF injection rejected by ipc_client */
+    /* 8e. CRLF injection rejected by ipc_client + out-of-range enum rejected (400) */
     assert(ipc_client_post_action(cli, "/api/v1/health\r\nX-Evil: 1", "{}") == -EINVAL);
     assert(ipc_client_post_sync(cli, "/api/v1/playback/pause\r\n", "{}", NULL) == -EINVAL);
+    const char *bad_src_q = "{\"tracks\":[{\"track_id\":\"e1\",\"source\":99,\"codec\":1}]}";
+    const char *bad_cdc_q = "{\"tracks\":[{\"track_id\":\"e2\",\"source\":0,\"codec\":99}]}";
+    int enum_http = 0;
+    assert(ipc_client_post_sync(cli, BGM4_ROUTE_QUEUE_REPLACE, bad_src_q, &enum_http) == -EINVAL &&
+           enum_http == 400);
+    assert(ipc_client_post_sync(cli, BGM4_ROUTE_QUEUE_REPLACE, bad_cdc_q, &enum_http) == -EINVAL &&
+           enum_http == 400);
+
+    /* 8e2. Removing active track stops playback */
+    const char *rm_q = "{\"tracks\":[{\"track_id\":\"rm1\",\"source\":0,\"codec\":1}]}";
+    assert(ipc_client_post_sync(cli, BGM4_ROUTE_QUEUE_REPLACE, rm_q, NULL) == 0);
+    assert(ipc_client_post_sync(cli, BGM4_ROUTE_QUEUE_REMOVE, "{\"index\":0}", NULL) == 0);
+    assert(ipc_client_sync_once(cli) == 0);
+    bgm4_playback_state_t rm_st;
+    assert(ipc_client_get_state(cli, &rm_st) == 0 && rm_st.status == BGM4_STATUS_STOPPED);
+
+    /* 8e3. localhost normalizes to 127.0.0.1 to match strict Host pinning */
+    bgm4_ipc_client_t *lh_cli = ipc_client_create("localhost", port);
+    assert(lh_cli != NULL && ipc_client_sync_once(lh_cli) == 0);
+    ipc_client_destroy(lh_cli);
 
     /* 8f. Case-insensitive query redaction in GET /api/v1/queue */
     const char *cred_q =

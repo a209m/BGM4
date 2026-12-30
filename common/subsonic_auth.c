@@ -2,16 +2,18 @@
 #define _DEFAULT_SOURCE
 
 #include "common/subsonic_auth.h"
+#include "common/ps4_runtime_hygiene.h"
 
 #include <errno.h>
 #include <fcntl.h>
-#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#include <time.h>
 #include <unistd.h>
 
+#ifdef __ORBIS__
+#include <orbis/Random.h>
+#endif
 #if defined(__linux__) && !defined(__ORBIS__)
 #include <sys/random.h>
 #endif
@@ -191,13 +193,17 @@ int bgm4_url_encode(const char *in, char *out, size_t out_sz) {
     return 0;
 }
 
-static _Atomic uint64_t g_salt_counter = 1;
-
-static void generate_salt_hex(char out_hex[13]) {
+static int generate_salt_hex(char out_hex[13]) {
     static const char k_hex[] = "0123456789abcdef";
     uint8_t rnd[6];
     size_t got = 0;
 
+#ifdef __ORBIS__
+    int rc = sceRandomGetRandomNumber(rnd, sizeof(rnd));
+    if (rc == 0) {
+        got = sizeof(rnd);
+    }
+#endif
 #if defined(__linux__) && !defined(__ORBIS__)
     while (got < sizeof(rnd)) {
         ssize_t n = getrandom(rnd + got, sizeof(rnd) - got, 0);
@@ -227,16 +233,9 @@ static void generate_salt_hex(char out_hex[13]) {
         }
     }
     if (got < sizeof(rnd)) {
-        struct timespec ts;
-        clock_gettime(CLOCK_MONOTONIC, &ts);
-        uint64_t x = atomic_fetch_add(&g_salt_counter, 1ULL);
-        x ^= ((uint64_t)ts.tv_sec << 20) ^ (uint64_t)ts.tv_nsec ^ (uint64_t)(uintptr_t)&ts;
-        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
-        x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
-        x ^= (x >> 31);
-        for (size_t i = got; i < sizeof(rnd); i++) {
-            rnd[i] = (uint8_t)(x >> (i * 8U));
-        }
+        bgm4_log(BGM4_LOG_ERROR, "subsonic_auth: CSPRNG unavailable for salt generation");
+        bgm4_secure_zero(rnd, sizeof(rnd));
+        return -EIO;
     }
 
     for (size_t i = 0; i < sizeof(rnd); i++) {
@@ -244,6 +243,7 @@ static void generate_salt_hex(char out_hex[13]) {
         out_hex[i * 2U + 1U] = k_hex[rnd[i] & 0x0FU];
     }
     out_hex[12] = '\0';
+    return 0;
 }
 
 static int is_http_url(const char *url) {
@@ -284,7 +284,11 @@ int bgm4_subsonic_build_url(const bgm4_config_t *cfg, const char *endpoint,
     }
 
     char salt[13];
-    generate_salt_hex(salt);
+    rc = generate_salt_hex(salt);
+    if (rc != 0) {
+        out_url[0] = '\0';
+        return rc;
+    }
 
     char token_in[BGM4_MAX_STR_LEN + 16U];
     size_t plen = strnlen(cfg->subsonic_pass, BGM4_MAX_STR_LEN - 1U);

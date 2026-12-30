@@ -131,6 +131,7 @@ struct bgm4_music_core {
     uint32_t tail;
     uint32_t count;
     int wake_pending;
+    _Atomic int terminate_pending;
     _Atomic int ready;
     _Atomic int bgm_banned;
     int16_t pad_buf[BGM4_AUDIO_GRAIN_FRAMES * BGM4_AUDIO_CHANNELS];
@@ -178,7 +179,7 @@ __attribute__((unused))
 static void music_core_forward_button_event(int32_t event_id, int32_t value, void *user_arg) {
     bgm4_music_core_t *mc = (bgm4_music_core_t *)user_arg;
     bgm4_panel_event_type_t ev = map_core_event_to_panel(event_id);
-    if (!mc || ev == BGM4_PANEL_EVENT_NONE) {
+    if (!mc || !atomic_load(&mc->ready) || ev == BGM4_PANEL_EVENT_NONE) {
         return;
     }
     /* Never touch audio_mu or invoke external SDK calls from button callback context. */
@@ -241,10 +242,10 @@ static int bgm_open_locked(bgm4_music_core_t *mc) {
     }
 #ifdef BGM4_ENABLE_VERIFIED_MUSIC_CORE_ABI
     pthread_mutex_lock(&mc->sdk_mu);
-    int can_use_mc = (atomic_load(&mc->ready) && mc->mc_initialized);
-    pthread_mutex_unlock(&mc->sdk_mu);
-    if (can_use_mc && mc->fn_bgm_open && mc->fn_bgm_start && mc->fn_bgm_output) {
+    if (atomic_load(&mc->ready) && mc->mc_initialized &&
+        mc->fn_bgm_open && mc->fn_bgm_start && mc->fn_bgm_output) {
         if (mc->bgm_using_music_core && mc->mc_bgm_started) {
+            pthread_mutex_unlock(&mc->sdk_mu);
             return 0;
         }
         int orc = mc->fn_bgm_open();
@@ -253,7 +254,6 @@ static int bgm_open_locked(bgm4_music_core_t *mc) {
             if (src == 0) {
                 mc->mc_bgm_started = 1;
                 mc->bgm_using_music_core = 1;
-                pthread_mutex_lock(&mc->sdk_mu);
                 music_core_refresh_authority_locked(mc);
                 pthread_mutex_unlock(&mc->sdk_mu);
                 return 0;
@@ -261,14 +261,18 @@ static int bgm_open_locked(bgm4_music_core_t *mc) {
             if (mc->fn_bgm_close) {
                 (void)mc->fn_bgm_close();
             }
+            pthread_mutex_unlock(&mc->sdk_mu);
             bgm4_log(BGM4_LOG_WARN,
                      "sceCustomMusicCoreBgmStart failed: 0x%x; falling back to sceAudioOut",
                      (unsigned)src);
         } else {
+            pthread_mutex_unlock(&mc->sdk_mu);
             bgm4_log(BGM4_LOG_WARN,
                      "sceCustomMusicCoreBgmOpen failed: 0x%x; falling back to sceAudioOut",
                      (unsigned)orc);
         }
+    } else {
+        pthread_mutex_unlock(&mc->sdk_mu);
     }
 #endif
     mc->bgm_using_music_core = 0;
@@ -329,6 +333,7 @@ bgm4_music_core_t *music_core_create(void) {
     if (!mc) {
         return NULL;
     }
+    atomic_init(&mc->terminate_pending, 0);
     atomic_init(&mc->ready, 0);
     atomic_init(&mc->bgm_banned, 0);
     if (pthread_mutex_init(&mc->mu, NULL) != 0) {
@@ -366,7 +371,7 @@ bgm4_music_core_t *music_core_create(void) {
 #ifdef __ORBIS__
     mc->audio_out_handle = -1;
     mc->module_handle = -1;
-    int s_rc = sceSysmoduleLoadModule(BGM4_SYSMODULE_CUSTOM_MUSIC_CORE);
+    int s_rc = sceSysmoduleLoadModuleInternal(BGM4_SYSMODULE_CUSTOM_MUSIC_CORE);
     if (s_rc == 0) {
         mc->sysmodule_loaded = 1;
         mc->module_handle = find_loaded_module("libSceCustomMusicCore");
@@ -452,12 +457,8 @@ void music_core_destroy(bgm4_music_core_t *mc) {
     music_core_bgm_close(mc);
 #ifdef __ORBIS__
     pthread_mutex_lock(&mc->sdk_mu);
-#ifdef BGM4_ENABLE_VERIFIED_MUSIC_CORE_ABI
-    if (mc->mc_initialized && mc->fn_terminate) {
-        (void)mc->fn_terminate();
-        mc->mc_initialized = 0;
-    }
-#endif
+    orbis_mc_terminate_fn term_fn = (mc->mc_initialized ? mc->fn_terminate : NULL);
+    mc->mc_initialized = 0;
     int sprx_loaded = mc->sprx_loaded_by_us;
     int sysmod_loaded = mc->sysmodule_loaded;
     int mod_handle = mc->module_handle;
@@ -466,10 +467,18 @@ void music_core_destroy(bgm4_music_core_t *mc) {
     mc->module_handle = -1;
     pthread_mutex_unlock(&mc->sdk_mu);
 
+#ifdef BGM4_ENABLE_VERIFIED_MUSIC_CORE_ABI
+    if (term_fn) {
+        (void)term_fn();
+    }
+#else
+    (void)term_fn;
+#endif
+
     if (sprx_loaded && mod_handle >= 0) {
         (void)sceKernelStopUnloadModule(mod_handle, 0, NULL, 0, NULL, NULL);
     } else if (sysmod_loaded) {
-        (void)sceSysmoduleUnloadModule(BGM4_SYSMODULE_CUSTOM_MUSIC_CORE);
+        (void)sceSysmoduleUnloadModuleInternal(BGM4_SYSMODULE_CUSTOM_MUSIC_CORE);
     }
 #endif
     pthread_cond_destroy(&mc->cv);
@@ -539,6 +548,12 @@ void music_core_inject_event(bgm4_music_core_t *mc, bgm4_panel_event_type_t type
         return;
     }
     pthread_mutex_lock(&mc->mu);
+    if (type == BGM4_PANEL_EVENT_TERMINATE) {
+        atomic_store_explicit(&mc->terminate_pending, 1, memory_order_release);
+        pthread_cond_broadcast(&mc->cv);
+        pthread_mutex_unlock(&mc->mu);
+        return;
+    }
     if (mc->count == BGM4_PANEL_EVENT_CAP) {
         /* Drop oldest so recent button presses (especially TERMINATE) survive. */
         mc->tail = (mc->tail + 1U) % BGM4_PANEL_EVENT_CAP;
@@ -573,9 +588,12 @@ int music_core_poll_event(bgm4_music_core_t *mc, bgm4_panel_event_t *out, int ti
     music_core_poll_buttons_stub(mc);
 
     pthread_mutex_lock(&mc->mu);
-    if (mc->count == 0 && !mc->wake_pending && timeout_ms != 0) {
+    if (mc->count == 0 && !mc->wake_pending &&
+        !atomic_load_explicit(&mc->terminate_pending, memory_order_acquire) &&
+        timeout_ms != 0) {
         if (timeout_ms < 0) {
-            while (mc->count == 0 && !mc->wake_pending) {
+            while (mc->count == 0 && !mc->wake_pending &&
+                   !atomic_load_explicit(&mc->terminate_pending, memory_order_acquire)) {
                 pthread_cond_wait(&mc->cv, &mc->mu);
             }
         } else {
@@ -591,7 +609,8 @@ int music_core_poll_event(bgm4_music_core_t *mc, bgm4_panel_event_t *out, int ti
                 ts.tv_sec += 1;
                 ts.tv_nsec -= 1000000000L;
             }
-            while (mc->count == 0 && !mc->wake_pending) {
+            while (mc->count == 0 && !mc->wake_pending &&
+                   !atomic_load_explicit(&mc->terminate_pending, memory_order_acquire)) {
                 int wrc = pthread_cond_timedwait(&mc->cv, &mc->mu, &ts);
                 if (wrc == ETIMEDOUT) {
                     break;
@@ -600,6 +619,12 @@ int music_core_poll_event(bgm4_music_core_t *mc, bgm4_panel_event_t *out, int ti
         }
     }
 
+    if (atomic_exchange_explicit(&mc->terminate_pending, 0, memory_order_acq_rel)) {
+        out->type = BGM4_PANEL_EVENT_TERMINATE;
+        out->value = 0;
+        pthread_mutex_unlock(&mc->mu);
+        return 1;
+    }
     if (mc->count > 0) {
         *out = mc->events[mc->tail];
         mc->tail = (mc->tail + 1U) % BGM4_PANEL_EVENT_CAP;
@@ -637,7 +662,10 @@ int music_core_bgm_write(bgm4_music_core_t *mc, const int16_t *pcm, uint32_t fra
 #ifdef __ORBIS__
     int use_mc = 0;
 #ifdef BGM4_ENABLE_VERIFIED_MUSIC_CORE_ABI
-    use_mc = (mc->bgm_using_music_core && mc->mc_bgm_started && mc->fn_bgm_output);
+    pthread_mutex_lock(&mc->sdk_mu);
+    use_mc = (atomic_load(&mc->ready) && mc->mc_initialized &&
+              mc->bgm_using_music_core && mc->mc_bgm_started && mc->fn_bgm_output);
+    pthread_mutex_unlock(&mc->sdk_mu);
 #endif
     if (!use_mc && mc->audio_out_handle < 0 && !mc->bgm_using_music_core) {
         rc = bgm_open_locked(mc);
@@ -646,7 +674,10 @@ int music_core_bgm_write(bgm4_music_core_t *mc, const int16_t *pcm, uint32_t fra
             return rc;
         }
 #ifdef BGM4_ENABLE_VERIFIED_MUSIC_CORE_ABI
-        use_mc = (mc->bgm_using_music_core && mc->mc_bgm_started && mc->fn_bgm_output);
+        pthread_mutex_lock(&mc->sdk_mu);
+        use_mc = (atomic_load(&mc->ready) && mc->mc_initialized &&
+                  mc->bgm_using_music_core && mc->mc_bgm_started && mc->fn_bgm_output);
+        pthread_mutex_unlock(&mc->sdk_mu);
 #endif
     }
     if (!use_mc && mc->audio_out_handle < 0) {
@@ -684,15 +715,29 @@ int music_core_bgm_write(bgm4_music_core_t *mc, const int16_t *pcm, uint32_t fra
 
 #ifdef BGM4_ENABLE_VERIFIED_MUSIC_CORE_ABI
         if (use_mc) {
-            rc = mc->fn_bgm_output(out_ptr, BGM4_AUDIO_GRAIN_FRAMES);
+            pthread_mutex_lock(&mc->sdk_mu);
+            if (atomic_load(&mc->ready) && mc->mc_initialized &&
+                mc->bgm_using_music_core && mc->mc_bgm_started && mc->fn_bgm_output) {
+                rc = mc->fn_bgm_output(out_ptr, BGM4_AUDIO_GRAIN_FRAMES);
+                pthread_mutex_unlock(&mc->sdk_mu);
+            } else {
+                pthread_mutex_unlock(&mc->sdk_mu);
+                use_mc = 0;
+                if (mc->audio_out_handle < 0) {
+                    rc = -ENODEV;
+                } else {
+                    rc = sceAudioOutOutput(mc->audio_out_handle, out_ptr);
+                }
+            }
         } else
 #endif
         {
             rc = sceAudioOutOutput(mc->audio_out_handle, out_ptr);
         }
-        if (rc != 0) {
+        if (rc < 0) {
             break;
         }
+        rc = 0;
         offset += chunk;
     }
 #else
@@ -710,6 +755,7 @@ void music_core_bgm_close(bgm4_music_core_t *mc) {
     pthread_mutex_lock(&mc->audio_mu);
 #ifdef __ORBIS__
 #ifdef BGM4_ENABLE_VERIFIED_MUSIC_CORE_ABI
+    pthread_mutex_lock(&mc->sdk_mu);
     if (mc->mc_bgm_started) {
         if (mc->fn_bgm_stop) {
             (void)mc->fn_bgm_stop();
@@ -719,6 +765,7 @@ void music_core_bgm_close(bgm4_music_core_t *mc) {
         }
         mc->mc_bgm_started = 0;
     }
+    pthread_mutex_unlock(&mc->sdk_mu);
 #endif
     mc->bgm_using_music_core = 0;
     if (mc->audio_out_handle >= 0) {

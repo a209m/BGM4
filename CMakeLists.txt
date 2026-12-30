@@ -12,6 +12,8 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+add_compile_definitions(CJSON_NESTING_LIMIT=16)
+
 set(BGM4_COMMON_SRCS
     common/paths.c
     common/atomic_file.c
@@ -210,6 +212,7 @@ else()
     target_link_libraries(eboot2 PRIVATE
         SceAudioOut
         SceSysmodule
+        SceRandom
         # SceCustomMusicCore loaded dynamically via sceKernelLoadStartModule/sceKernelDlsym
         # in companion/music_core_bridge.c (no hard link dependency on SDK stub archive).
         curl
@@ -218,6 +221,7 @@ else()
         mbedcrypto
         m
         pthread
+        c
         kernel
     )
     bgm4_apply_project_warnings(eboot2)
@@ -241,12 +245,16 @@ else()
         SceUserService
         SceVideoOut
         SceSysmodule
+        SceRandom
         curl
         mbedtls
         mbedx509
         mbedcrypto
+        c++
+        c++abi
         m
         pthread
+        c
         kernel
     )
     bgm4_apply_project_warnings(eboot)

@@ -69,14 +69,6 @@ typedef struct {
     int wait_use_monotonic;
 } bgm4_stream_ring_t;
 
-/* SPSC lock-free PCM ring (stereo S16LE @ 48 kHz). */
-typedef struct {
-    int16_t *samples;
-    uint32_t cap_frames; /* power of two */
-    _Atomic uint32_t head_frames;
-    _Atomic uint32_t tail_frames;
-} bgm4_pcm_ring_t;
-
 typedef struct bgm4_queue_state bgm4_queue_state_t;
 typedef struct bgm4_audio_engine bgm4_audio_engine_t;
 typedef struct bgm4_net_loader bgm4_net_loader_t;
@@ -110,7 +102,7 @@ int queue_state_get_track_at(bgm4_queue_state_t *qs, int index, bgm4_track_t *ou
 int queue_state_replace(bgm4_queue_state_t *qs, const bgm4_track_t *tracks, uint32_t count,
                         int start_index, bgm4_track_t *out_started);
 int queue_state_append(bgm4_queue_state_t *qs, const bgm4_track_t *tracks, uint32_t count);
-int queue_state_remove(bgm4_queue_state_t *qs, int index);
+int queue_state_remove(bgm4_queue_state_t *qs, int index, int *out_removed_current);
 int queue_state_clear(bgm4_queue_state_t *qs);
 void queue_state_set_status(bgm4_queue_state_t *qs, bgm4_status_t st, const char *err_msg);
 void queue_state_set_position(bgm4_queue_state_t *qs, uint32_t pos_ms, uint32_t dur_ms);
@@ -261,9 +253,11 @@ int bgm4_daemon_cmd_seek_checked(bgm4_daemon_ctx_t *ctx, uint32_t pos_ms,
                                  const char *expected_track_id);
 int bgm4_daemon_cmd_volume(bgm4_daemon_ctx_t *ctx, int volume);
 int bgm4_daemon_cmd_mode(bgm4_daemon_ctx_t *ctx, int shuffle, bgm4_repeat_mode_t repeat);
+int bgm4_daemon_cmd_remove_index(bgm4_daemon_ctx_t *ctx, int index);
 void bgm4_daemon_on_track_eof(bgm4_daemon_ctx_t *ctx, uint32_t epoch);
 void bgm4_daemon_on_track_error(bgm4_daemon_ctx_t *ctx, uint32_t epoch, const char *err_msg);
 void bgm4_daemon_on_icy_title(bgm4_daemon_ctx_t *ctx, uint32_t epoch, const char *title);
+void bgm4_daemon_on_position(bgm4_daemon_ctx_t *ctx, uint32_t epoch, uint32_t pos_ms);
 void bgm4_daemon_notify_ring_space(bgm4_daemon_ctx_t *ctx);
 int bgm4_daemon_pcm_sink_write(bgm4_daemon_ctx_t *ctx, const int16_t *pcm, uint32_t frames);
 void bgm4_daemon_pcm_sink_close(bgm4_daemon_ctx_t *ctx);

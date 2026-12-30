@@ -2,6 +2,7 @@
 
 #include "companion/companion_internal.h"
 #include "common/paths.h"
+#include "common/subsonic_auth.h"
 #include "cJSON.h"
 
 #include <arpa/inet.h>
@@ -32,6 +33,7 @@
 #define IPC_POLL_TIMEOUT_MS          250
 #define IPC_TOTAL_REQUEST_TIMEOUT_MS 15000ULL
 #define BGM4_BROWSE_MAX_TRACKS       256U
+#define BGM4_IPC_MAX_TOTAL_RESP_BYTES (4U * 1024U * 1024U)
 
 typedef enum {
     SLOT_RECV_HDR = 0,
@@ -57,6 +59,7 @@ typedef struct {
     char target[512];
     char *resp_buf;
     int resp_used_flex;
+    size_t resp_alloc_bytes;
     size_t resp_len;
     size_t resp_sent;
 } ipc_client_slot_t;
@@ -75,6 +78,7 @@ struct bgm4_ipc_server {
     pthread_cond_t join_cv;
     int thread_done;
     size_t total_body_bytes;
+    size_t total_resp_bytes;
     uint64_t peak_ram_bytes;
     /* Single-slot async browse worker keeps T4 non-blocking. */
     pthread_t browse_thread;
@@ -366,11 +370,30 @@ static void slot_free_body(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
             srv->total_body_bytes = 0;
         }
     }
+    if (s->body_buf && s->body_alloc_bytes > 0 && strcmp(s->target, BGM4_ROUTE_CONFIG) == 0) {
+        bgm4_secure_zero(s->body_buf, s->body_alloc_bytes);
+    }
     ipc_free(s->body_buf, s->body_used_flex);
     s->body_buf = NULL;
     s->body_used_flex = 0;
     s->body_alloc_bytes = 0;
     s->body_len = 0;
+}
+
+static void slot_free_resp(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
+    if (srv && s->resp_alloc_bytes > 0) {
+        if (srv->total_resp_bytes >= s->resp_alloc_bytes) {
+            srv->total_resp_bytes -= s->resp_alloc_bytes;
+        } else {
+            srv->total_resp_bytes = 0;
+        }
+    }
+    ipc_free(s->resp_buf, s->resp_used_flex);
+    s->resp_buf = NULL;
+    s->resp_used_flex = 0;
+    s->resp_alloc_bytes = 0;
+    s->resp_len = 0;
+    s->resp_sent = 0;
 }
 
 static void slot_reset_srv(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
@@ -379,11 +402,7 @@ static void slot_reset_srv(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
         s->fd = -1;
     }
     slot_free_body(srv, s);
-    ipc_free(s->resp_buf, s->resp_used_flex);
-    s->resp_buf = NULL;
-    s->resp_used_flex = 0;
-    s->resp_len = 0;
-    s->resp_sent = 0;
+    slot_free_resp(srv, s);
     s->hdr_len = 0;
     s->content_length = 0;
     s->browse_gen = 0;
@@ -424,10 +443,15 @@ static int slot_set_response(ipc_client_slot_t *s, int code, const char *json_bo
     return 0;
 }
 
-static void slot_attach_response(ipc_client_slot_t *s, char *buf, size_t len, int used_flex) {
-    ipc_free(s->resp_buf, s->resp_used_flex);
+static void slot_attach_response(bgm4_ipc_server_t *srv, ipc_client_slot_t *s,
+                                 char *buf, size_t len, int used_flex) {
+    slot_free_resp(srv, s);
     s->resp_buf = buf;
     s->resp_used_flex = used_flex;
+    s->resp_alloc_bytes = len;
+    if (srv) {
+        srv->total_resp_bytes += len;
+    }
     s->resp_len = len;
     s->resp_sent = 0;
     s->state = SLOT_SEND;
@@ -480,6 +504,24 @@ static cJSON *track_to_json(const bgm4_track_t *t) {
     return obj;
 }
 
+static int json_get_enum_in_range(const cJSON *obj, const char *key,
+                                 int min_val, int max_val, int def_val, int *out) {
+    const cJSON *it = cJSON_GetObjectItemCaseSensitive(obj, key);
+    if (!it) {
+        *out = def_val;
+        return 0;
+    }
+    if (!cJSON_IsNumber(it) || !isfinite(it->valuedouble)) {
+        return -EINVAL;
+    }
+    double d = it->valuedouble;
+    if (d < (double)min_val || d > (double)max_val || (double)(int)d != d) {
+        return -EINVAL;
+    }
+    *out = (int)d;
+    return 0;
+}
+
 static int track_from_json(const cJSON *obj, bgm4_track_t *out) {
     if (!cJSON_IsObject(obj) || !out) return -EINVAL;
     memset(out, 0, sizeof(*out));
@@ -490,8 +532,20 @@ static int track_from_json(const cJSON *obj, bgm4_track_t *out) {
     json_copy_str(obj, BGM4_JSON_URL, out->url, sizeof(out->url));
     json_copy_str(obj, BGM4_JSON_LOCAL_PATH, out->local_path, sizeof(out->local_path));
     json_copy_str(obj, BGM4_JSON_ART_PATH, out->art_path, sizeof(out->art_path));
-    out->source = (bgm4_source_type_t)json_get_int(obj, BGM4_JSON_SOURCE, BGM4_SOURCE_LOCAL, NULL);
-    out->codec = (bgm4_audio_codec_t)json_get_int(obj, BGM4_JSON_CODEC, BGM4_CODEC_UNKNOWN, NULL);
+    int src = BGM4_SOURCE_LOCAL;
+    if (json_get_enum_in_range(obj, BGM4_JSON_SOURCE,
+                               BGM4_SOURCE_LOCAL, BGM4_SOURCE_ICY,
+                               BGM4_SOURCE_LOCAL, &src) != 0) {
+        return -EINVAL;
+    }
+    out->source = (bgm4_source_type_t)src;
+    int codec = BGM4_CODEC_UNKNOWN;
+    if (json_get_enum_in_range(obj, BGM4_JSON_CODEC,
+                               BGM4_CODEC_UNKNOWN, BGM4_CODEC_VORBIS,
+                               BGM4_CODEC_UNKNOWN, &codec) != 0) {
+        return -EINVAL;
+    }
+    out->codec = (bgm4_audio_codec_t)codec;
     uint64_t dur = json_get_u64(obj, BGM4_JSON_DURATION_MS, 0);
     out->duration_ms = (dur > (uint64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)dur;
     out->size_bytes = json_get_u64(obj, BGM4_JSON_SIZE_BYTES, 0);
@@ -505,9 +559,13 @@ static int track_from_json(const cJSON *obj, bgm4_track_t *out) {
     return 0;
 }
 
-static int send_tracks_response(ipc_client_slot_t *s, const bgm4_track_t *tracks,
+static int send_tracks_response(bgm4_ipc_server_t *srv, ipc_client_slot_t *s,
+                                const bgm4_track_t *tracks,
                                 uint32_t count, int include_rev, uint64_t queue_rev,
                                 const char *server_boot_id) {
+    if (srv->total_resp_bytes >= BGM4_IPC_MAX_TOTAL_RESP_BYTES) {
+        return slot_send_error(s, BGM4_HTTP_SERVICE_UNAVAILABLE, "response budget busy");
+    }
     char *resp = NULL;
     size_t resp_len = 0;
     int used_flex = 0;
@@ -519,7 +577,11 @@ static int send_tracks_response(ipc_client_slot_t *s, const bgm4_track_t *tracks
         }
         return slot_send_error(s, BGM4_HTTP_INTERNAL_ERROR, "oom");
     }
-    slot_attach_response(s, resp, resp_len, used_flex);
+    if (resp_len > BGM4_IPC_MAX_TOTAL_RESP_BYTES - srv->total_resp_bytes) {
+        ipc_free(resp, used_flex);
+        return slot_send_error(s, BGM4_HTTP_SERVICE_UNAVAILABLE, "response budget busy");
+    }
+    slot_attach_response(srv, s, resp, resp_len, used_flex);
     return 0;
 }
 
@@ -806,6 +868,10 @@ static void handle_get_queue(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
         slot_send_error(s, BGM4_HTTP_SERVICE_UNAVAILABLE, "daemon unavailable");
         return;
     }
+    if (srv->total_resp_bytes >= BGM4_IPC_MAX_TOTAL_RESP_BYTES) {
+        slot_send_error(s, BGM4_HTTP_SERVICE_UNAVAILABLE, "response budget busy");
+        return;
+    }
     char *resp = NULL;
     size_t resp_len = 0;
     int used_flex = 0;
@@ -819,7 +885,12 @@ static void handle_get_queue(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
                         (rc == -ENOMEM) ? "oom" : "failed to read queue");
         return;
     }
-    slot_attach_response(s, resp, resp_len, used_flex);
+    if (resp_len > BGM4_IPC_MAX_TOTAL_RESP_BYTES - srv->total_resp_bytes) {
+        ipc_free(resp, used_flex);
+        slot_send_error(s, BGM4_HTTP_SERVICE_UNAVAILABLE, "response budget busy");
+        return;
+    }
+    slot_attach_response(srv, s, resp, resp_len, used_flex);
 }
 
 static void handle_get_local_library(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
@@ -835,7 +906,7 @@ static void handle_get_local_library(bgm4_ipc_server_t *srv, ipc_client_slot_t *
         return;
     }
     if (est == 0U) {
-        send_tracks_response(s, NULL, 0U, 0, 0, NULL);
+        send_tracks_response(srv, s, NULL, 0U, 0, 0, NULL);
         return;
     }
     int tracks_used_flex = 0;
@@ -862,7 +933,7 @@ static void handle_get_local_library(bgm4_ipc_server_t *srv, ipc_client_slot_t *
         }
         safe_count++;
     }
-    send_tracks_response(s, tracks, safe_count, 0, 0, NULL);
+    send_tracks_response(srv, s, tracks, safe_count, 0, 0, NULL);
     ipc_free(tracks, tracks_used_flex);
 }
 
@@ -933,11 +1004,19 @@ static void handle_post_config(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
         return;
     }
     if (check_request_preconditions(srv, qs, body, s) != 0) {
+        const cJSON *pw = cJSON_GetObjectItemCaseSensitive(body, BGM4_JSON_SUBSONIC_PASS);
+        if (cJSON_IsString(pw) && pw->valuestring) {
+            bgm4_secure_zero(pw->valuestring, strlen(pw->valuestring));
+        }
         cJSON_Delete(body);
         return;
     }
     bgm4_config_t *cfg = (bgm4_config_t *)calloc(1, sizeof(*cfg));
     if (!cfg) {
+        const cJSON *pw = cJSON_GetObjectItemCaseSensitive(body, BGM4_JSON_SUBSONIC_PASS);
+        if (cJSON_IsString(pw) && pw->valuestring) {
+            bgm4_secure_zero(pw->valuestring, strlen(pw->valuestring));
+        }
         cJSON_Delete(body);
         slot_send_error(s, BGM4_HTTP_INTERNAL_ERROR, "oom");
         return;
@@ -1009,8 +1088,11 @@ static void handle_post_config(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
     }
 
     int rc = queue_state_update_config(qs, cfg, update_pass);
-    memset(cfg->subsonic_pass, 0, sizeof(cfg->subsonic_pass));
+    bgm4_secure_zero(cfg->subsonic_pass, sizeof(cfg->subsonic_pass));
     free(cfg);
+    if (cJSON_IsString(pass) && pass->valuestring) {
+        bgm4_secure_zero(pass->valuestring, strlen(pass->valuestring));
+    }
     cJSON_Delete(body);
     if (rc != 0) {
         slot_send_error(s, BGM4_HTTP_INTERNAL_ERROR, "config update failed");
@@ -1020,8 +1102,11 @@ static void handle_post_config(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
     return;
 
 bad_req:
-    memset(cfg->subsonic_pass, 0, sizeof(cfg->subsonic_pass));
+    bgm4_secure_zero(cfg->subsonic_pass, sizeof(cfg->subsonic_pass));
     free(cfg);
+    if (cJSON_IsString(pass) && pass->valuestring) {
+        bgm4_secure_zero(pass->valuestring, strlen(pass->valuestring));
+    }
     cJSON_Delete(body);
     slot_send_error(s, BGM4_HTTP_BAD_REQUEST, "invalid config payload");
 }
@@ -1562,7 +1647,7 @@ static void dispatch_request(bgm4_ipc_server_t *srv, ipc_client_slot_t *s) {
         int has_idx = 0;
         int idx = json_get_int(body, BGM4_JSON_INDEX, -1, &has_idx);
         cJSON_Delete(body);
-        if (!has_idx || idx < 0 || queue_state_remove(qs, idx) != 0) {
+        if (!has_idx || idx < 0 || bgm4_daemon_cmd_remove_index(srv->ctx, idx) != 0) {
             slot_send_error(s, BGM4_HTTP_BAD_REQUEST, "invalid index");
             return;
         }
@@ -1959,7 +2044,7 @@ static void drain_completed_browse(bgm4_ipc_server_t *srv, uint64_t now_ms) {
         ipc_client_slot_t *s = &srv->slots[slot_idx];
         if (s->fd >= 0 && s->state == SLOT_WAIT_BROWSE && s->browse_gen == gen) {
             if (rc == 0 && tracks) {
-                (void)send_tracks_response(s, tracks, count, 0, 0, NULL);
+                (void)send_tracks_response(srv, s, tracks, count, 0, 0, NULL);
             } else {
                 int code = (rc == -EINVAL) ? BGM4_HTTP_BAD_REQUEST :
                            (rc == -ENOTCONN || rc == -ECANCELED) ? BGM4_HTTP_SERVICE_UNAVAILABLE :

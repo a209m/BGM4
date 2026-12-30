@@ -467,8 +467,8 @@ void *bgm4_tracked_alloc(size_t size) {
             break;
         }
     }
-    unsigned char *raw = (unsigned char *)malloc(total);
-    if (!raw) {
+    void *raw_v = NULL;
+    if (posix_memalign(&raw_v, 16U, total) != 0 || !raw_v) {
         uint64_t used = atomic_load_explicit(&g_ext_used, memory_order_acquire);
         for (;;) {
             uint64_t next = (used >= (uint64_t)total) ? (used - (uint64_t)total) : 0U;
@@ -480,11 +480,44 @@ void *bgm4_tracked_alloc(size_t size) {
         }
         return NULL;
     }
+    unsigned char *raw = (unsigned char *)raw_v;
     bgm4_ext_hdr_t *hdr = (bgm4_ext_hdr_t *)raw;
     hdr->size = total;
     hdr->magic = BGM4_EXT_MAGIC;
     update_total_peak();
     return raw + hdr_sz;
+}
+
+void *bgm4_tracked_realloc(void *ptr, size_t size) {
+    if (!ptr) {
+        return bgm4_tracked_alloc(size);
+    }
+    if (size == 0U) {
+        bgm4_tracked_free(ptr);
+        return NULL;
+    }
+    if (((uintptr_t)ptr & 15U) != 0U) {
+        return NULL;
+    }
+    size_t hdr_sz = align16(sizeof(bgm4_ext_hdr_t));
+    if (hdr_sz == 0U) {
+        return NULL;
+    }
+    bgm4_ext_hdr_t *hdr = (bgm4_ext_hdr_t *)((unsigned char *)ptr - hdr_sz);
+    if (hdr->magic != BGM4_EXT_MAGIC) {
+        return NULL;
+    }
+    size_t old_payload = (hdr->size > hdr_sz) ? (hdr->size - hdr_sz) : 0U;
+    void *new_p = bgm4_tracked_alloc(size);
+    if (!new_p) {
+        return NULL;
+    }
+    size_t copy_len = (old_payload < size) ? old_payload : size;
+    if (copy_len > 0U) {
+        memcpy(new_p, ptr, copy_len);
+    }
+    bgm4_tracked_free(ptr);
+    return new_p;
 }
 
 void bgm4_tracked_free(void *ptr) {

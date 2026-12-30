@@ -64,16 +64,25 @@ int bgm4_atomic_write_file(const char *path, const void *data, size_t len, mode_
         return -EINVAL;
     }
     char tmp_path[768];
-    uint64_t seq = atomic_fetch_add_explicit(&g_tmp_seq, 1ULL, memory_order_relaxed) + 1ULL;
-    int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld.%llu",
-                     path, (long)getpid(), (unsigned long long)seq);
-    if (n < 0 || (size_t)n >= sizeof(tmp_path)) {
-        return -ENAMETOOLONG;
-    }
+    int fd = -1;
+    for (int attempt = 0; attempt < 64; attempt++) {
+        uint64_t seq = atomic_fetch_add_explicit(&g_tmp_seq, 1ULL, memory_order_relaxed) + 1ULL;
+        int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld.%llu",
+                         path, (long)getpid(), (unsigned long long)seq);
+        if (n < 0 || (size_t)n >= sizeof(tmp_path)) {
+            return -ENAMETOOLONG;
+        }
 
-    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode);
+        fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode);
+        if (fd >= 0) {
+            break;
+        }
+        if (errno != EEXIST) {
+            return -errno;
+        }
+    }
     if (fd < 0) {
-        return -errno;
+        return -EEXIST;
     }
 
     const unsigned char *p = (const unsigned char *)data;

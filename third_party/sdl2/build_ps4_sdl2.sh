@@ -15,9 +15,17 @@ fi
 CC="${CC:-clang}"
 AR="${AR:-llvm-ar}"
 RANLIB="${RANLIB:-llvm-ranlib}"
+LD="${LD:-ld.lld}"
+NM="${NM:-llvm-nm}"
+STRIP="${STRIP:-llvm-strip}"
+OBJDUMP="${OBJDUMP:-llvm-objdump}"
+PKG_CONFIG=false
+PKG_CONFIG_LIBDIR=""
+export LD NM STRIP OBJDUMP PKG_CONFIG PKG_CONFIG_LIBDIR
 
 ORBIS_CFLAGS="-target x86_64-pc-freebsd12-elf -march=btver2 -fPIC -fno-plt -ffunction-sections -fdata-sections -funwind-tables -D__ORBIS__ -DBGM4_PS4=1 -O2 -isysroot ${OO_PS4_TOOLCHAIN} -isystem ${OO_PS4_TOOLCHAIN}/include"
-ORBIS_LDFLAGS="-target x86_64-pc-freebsd12-elf -fuse-ld=lld -L${OO_PS4_TOOLCHAIN}/lib -Wl,-z,max-page-size=0x4000 -Wl,-z,common-page-size=0x4000"
+# Safe to include -pie/-nostdlib/crt1.o because --disable-shared is enforced below.
+ORBIS_LDFLAGS="-target x86_64-pc-freebsd12-elf -fuse-ld=lld -L${OO_PS4_TOOLCHAIN}/lib -Wl,-z,max-page-size=0x4000 -Wl,-z,common-page-size=0x4000 -pie -nostdlib ${OO_PS4_TOOLCHAIN}/lib/crt1.o"
 
 # Prefix ABI check: Orbis pthread_*attr_t must be exactly 8 bytes.
 # shellcheck disable=SC2086
@@ -62,14 +70,47 @@ pushd "${BUILD_DIR}" >/dev/null
     --disable-video-opengl \
     --disable-video-opengles \
     --disable-video-vulkan \
+    --disable-video-x11 \
+    --disable-video-wayland \
+    --disable-video-kmsdrm \
+    --disable-video-directfb \
+    --disable-video-dummy \
+    --disable-dbus \
+    --disable-ibus \
+    --disable-udev \
+    --disable-libudev \
     --disable-audio \
+    --disable-pulseaudio \
+    --disable-alsa \
+    --disable-oss \
+    --disable-jack \
+    --disable-esd \
+    --disable-arts \
+    --disable-nas \
+    --disable-sndio \
+    --disable-pipewire \
+    --disable-diskaudio \
+    --disable-dummyaudio \
     --disable-joystick \
     --disable-haptic \
+    --disable-hidapi \
+    --disable-sensor \
+    --disable-power \
+    --disable-filesystem \
+    --disable-locale \
+    --without-x \
     CC="${CC}" \
+    LD="${LD}" \
     AR="${AR}" \
     RANLIB="${RANLIB}" \
+    NM="${NM}" \
+    STRIP="${STRIP}" \
+    OBJDUMP="${OBJDUMP}" \
+    PKG_CONFIG="${PKG_CONFIG}" \
+    PKG_CONFIG_LIBDIR="${PKG_CONFIG_LIBDIR}" \
     CFLAGS="${ORBIS_CFLAGS}" \
-    LDFLAGS="${ORBIS_LDFLAGS}"
+    LDFLAGS="${ORBIS_LDFLAGS}" \
+    LIBS="-lc -lkernel"
 
 make -j"${JOBS}"
 make install

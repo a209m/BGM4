@@ -245,7 +245,10 @@ int bgm4_daemon_start(bgm4_daemon_ctx_t *ctx) {
         bgm4_log(BGM4_LOG_ERROR, "net_loader_start failed: %d", rc);
         (void)unlink(BGM4_TOKEN_PATH);
         ipc_server_request_stop(ctx->ipc);
-        (void)ipc_server_join(ctx->ipc, 500U);
+        if (ipc_server_join(ctx->ipc, 500U) != 0) {
+            bgm4_log(BGM4_LOG_WARN, "ipc_server_join timed out during start unwind");
+            atomic_store(&ctx->stop_timed_out, 1);
+        }
         return rc;
     }
     rc = audio_engine_start(ctx->audio);
@@ -254,8 +257,14 @@ int bgm4_daemon_start(bgm4_daemon_ctx_t *ctx) {
         (void)unlink(BGM4_TOKEN_PATH);
         net_loader_request_stop(ctx->loader);
         ipc_server_request_stop(ctx->ipc);
-        (void)ipc_server_join(ctx->ipc, 500U);
-        (void)net_loader_join(ctx->loader, 500U);
+        if (ipc_server_join(ctx->ipc, 500U) != 0) {
+            bgm4_log(BGM4_LOG_WARN, "ipc_server_join timed out during start unwind");
+            atomic_store(&ctx->stop_timed_out, 1);
+        }
+        if (net_loader_join(ctx->loader, 500U) != 0) {
+            bgm4_log(BGM4_LOG_WARN, "net_loader_join timed out during start unwind");
+            atomic_store(&ctx->stop_timed_out, 1);
+        }
         return rc;
     }
     atomic_store(&ctx->started, 1);
@@ -295,19 +304,37 @@ int bgm4_daemon_stop(bgm4_daemon_ctx_t *ctx, uint32_t timeout_ms) {
         if (ctx->audio) audio_engine_request_stop(ctx->audio);
         if (ctx->ring_inited) stream_ring_wake(&ctx->ring);
 
-        if (ctx->ipc && ipc_server_join(ctx->ipc, remaining_budget_ms(deadline)) != 0) {
-            bgm4_log(BGM4_LOG_WARN, "ipc_server_join timed out");
-            rc = -ETIMEDOUT;
+        if (ctx->ipc) {
+            uint32_t ipc_lim = remaining_budget_ms(deadline);
+            uint32_t ipc_cap = budget / 2U;
+            if (ipc_cap == 0U) {
+                ipc_cap = 1U;
+            }
+            if (ipc_lim > ipc_cap) {
+                ipc_lim = ipc_cap;
+            }
+            if (ipc_server_join(ctx->ipc, ipc_lim) != 0) {
+                bgm4_log(BGM4_LOG_WARN, "ipc_server_join timed out");
+                rc = -ETIMEDOUT;
+            }
         }
-        if (ctx->loader && net_loader_join(ctx->loader, remaining_budget_ms(deadline)) != 0) {
-            bgm4_log(BGM4_LOG_WARN, "net_loader_join timed out");
-            rc = -ETIMEDOUT;
+        if (ctx->loader) {
+            uint32_t nl_rem = remaining_budget_ms(deadline);
+            uint32_t nl_lim = nl_rem / 2U;
+            if (nl_lim == 0U) {
+                nl_lim = 1U;
+            }
+            if (net_loader_join(ctx->loader, nl_lim) != 0) {
+                bgm4_log(BGM4_LOG_WARN, "net_loader_join timed out");
+                rc = -ETIMEDOUT;
+            }
         }
         if (ctx->audio && audio_engine_join(ctx->audio, remaining_budget_ms(deadline)) != 0) {
             bgm4_log(BGM4_LOG_WARN, "audio_engine_join timed out");
             rc = -ETIMEDOUT;
         }
         if (rc == 0) {
+            (void)unlink(BGM4_TOKEN_PATH);
             atomic_store(&ctx->started, 0);
             atomic_store(&ctx->stop_timed_out, 0);
         } else {
@@ -535,7 +562,9 @@ int bgm4_daemon_cmd_volume(bgm4_daemon_ctx_t *ctx, int volume) {
         bgm4_playback_state_t st;
         queue_state_get_snapshot(ctx->queue, &st);
         audio_engine_set_volume(ctx->audio, st.volume);
+        pthread_mutex_unlock(&ctx->cmd_mu);
         music_core_notify_metadata(ctx->music_core, &st);
+        return 0;
     }
     pthread_mutex_unlock(&ctx->cmd_mu);
     return rc;
@@ -552,6 +581,44 @@ int bgm4_daemon_cmd_mode(bgm4_daemon_ctx_t *ctx, int shuffle, bgm4_repeat_mode_t
     }
     pthread_mutex_unlock(&ctx->cmd_mu);
     return rc;
+}
+
+int bgm4_daemon_cmd_remove_index(bgm4_daemon_ctx_t *ctx, int index) {
+    if (!ctx || index < 0) {
+        return -EINVAL;
+    }
+    pthread_mutex_lock(&ctx->cmd_mu);
+    bgm4_playback_state_t st;
+    queue_state_get_snapshot(ctx->queue, &st);
+    int was_active = (st.status == BGM4_STATUS_PLAYING || st.status == BGM4_STATUS_BUFFERING);
+    int removed_current = 0;
+    int rc = queue_state_remove(ctx->queue, index, &removed_current);
+    if (rc == 0 && removed_current) {
+        queue_state_get_snapshot(ctx->queue, &st);
+        if (st.has_now_playing && was_active) {
+            (void)cmd_play_track_locked(ctx, &st.now_playing, 0);
+        } else {
+            (void)cmd_stop_locked(ctx);
+        }
+    }
+    pthread_mutex_unlock(&ctx->cmd_mu);
+    return rc;
+}
+
+void bgm4_daemon_on_position(bgm4_daemon_ctx_t *ctx, uint32_t epoch, uint32_t pos_ms) {
+    if (!ctx || epoch == 0U || atomic_load(&ctx->shutdown_requested)) {
+        return;
+    }
+    if (pthread_mutex_trylock(&ctx->cmd_mu) != 0) {
+        return;
+    }
+    if (!atomic_load(&ctx->shutdown_requested) &&
+        epoch == atomic_load_explicit(&ctx->ring.epoch, memory_order_acquire)) {
+        bgm4_playback_state_t snap;
+        queue_state_get_snapshot(ctx->queue, &snap);
+        queue_state_set_position(ctx->queue, pos_ms, snap.duration_ms);
+    }
+    pthread_mutex_unlock(&ctx->cmd_mu);
 }
 
 void bgm4_daemon_on_track_eof(bgm4_daemon_ctx_t *ctx, uint32_t epoch) {
@@ -700,6 +767,10 @@ int main(void) {
         return 1;
     }
     if (bgm4_daemon_start(ctx) != 0) {
+        if (atomic_load(&ctx->stop_timed_out)) {
+            bgm4_log(BGM4_LOG_WARN, "start unwind timed out; exiting fast via _exit(1)");
+            _exit(1);
+        }
         bgm4_daemon_destroy(ctx);
         bgm4_flex_heap_destroy();
         return 1;
@@ -712,7 +783,7 @@ int main(void) {
     }
 
     int stop_rc = bgm4_daemon_stop(ctx, 2200U);
-    if (stop_rc != 0) {
+    if (stop_rc != 0 || atomic_load(&ctx->stop_timed_out)) {
         bgm4_log(BGM4_LOG_WARN, "shutdown hit deadline (rc=%d); exiting fast via _exit(0)",
                  stop_rc);
         _exit(0);

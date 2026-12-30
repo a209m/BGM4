@@ -57,11 +57,11 @@ typedef struct mock_easy {
     int in_multi;
     CURLcode result;
 
-    /* Scripted payload state */
-    const uint8_t *resp_headers;
+    /* Scripted payload state (owned copies so mock_curl_reset() never UAFs active streams) */
+    uint8_t *resp_headers;
     size_t resp_headers_len;
     int headers_sent;
-    const uint8_t *resp_body;
+    uint8_t *resp_body;
     size_t resp_body_len;
     size_t resp_pos;
     size_t chunk_size;
@@ -285,6 +285,8 @@ static void parse_mock_content_length(mock_easy_t *e) {
 }
 
 static void bind_route_locked(mock_easy_t *e) {
+    free(e->resp_headers);
+    free(e->resp_body);
     e->resp_headers = NULL;
     e->resp_headers_len = 0;
     e->resp_body = NULL;
@@ -307,10 +309,20 @@ static void bind_route_locked(mock_easy_t *e) {
         }
         if (g_routes[i].match_substr[0] == '\0' || strstr(e->url, g_routes[i].match_substr) != NULL) {
             g_routes[i].uses++;
-            e->resp_headers = g_routes[i].headers;
-            e->resp_headers_len = g_routes[i].headers_len;
-            e->resp_body = g_routes[i].body;
-            e->resp_body_len = g_routes[i].body_len;
+            if (g_routes[i].headers && g_routes[i].headers_len > 0) {
+                e->resp_headers = (uint8_t *)malloc(g_routes[i].headers_len + 1U);
+                if (e->resp_headers) {
+                    memcpy(e->resp_headers, g_routes[i].headers, g_routes[i].headers_len + 1U);
+                    e->resp_headers_len = g_routes[i].headers_len;
+                }
+            }
+            if (g_routes[i].body && g_routes[i].body_len > 0) {
+                e->resp_body = (uint8_t *)malloc(g_routes[i].body_len);
+                if (e->resp_body) {
+                    memcpy(e->resp_body, g_routes[i].body, g_routes[i].body_len);
+                    e->resp_body_len = g_routes[i].body_len;
+                }
+            }
             e->response_code = g_routes[i].http_code;
             e->chunk_size = g_routes[i].chunk_size;
             e->stall_forever = g_routes[i].stall_forever;
@@ -346,6 +358,8 @@ CURL *curl_easy_init(void) {
 void curl_easy_cleanup(CURL *curl) {
     mock_easy_t *e = (mock_easy_t *)curl;
     if (!e) return;
+    free(e->resp_headers);
+    free(e->resp_body);
     free(e->url);
     free(e->cainfo);
     free(e->range_hdr);

@@ -27,7 +27,6 @@ typedef enum {
 struct bgm4_audio_engine {
     bgm4_daemon_ctx_t *ctx;
     bgm4_stream_ring_t *ring;
-    bgm4_pcm_ring_t pcm_ring;
     ma_decoder decoder;
     int decoder_open;
     int used_flex;
@@ -365,64 +364,24 @@ void stream_ring_wake(bgm4_stream_ring_t *r) {
     pthread_mutex_unlock(&r->wait_mu);
 }
 
-/* ---- PCM ring helpers (SPSC stereo S16LE @ 48 kHz) ---- */
+/* ---- Audio output helpers (stereo S16LE @ 48 kHz) ---- */
 
-static uint32_t pcm_ring_push(bgm4_pcm_ring_t *pr, const int16_t *samples, uint32_t frames) {
-    uint32_t head = atomic_load_explicit(&pr->head_frames, memory_order_relaxed);
-    uint32_t tail = atomic_load_explicit(&pr->tail_frames, memory_order_acquire);
-    uint32_t used = head - tail;
-    uint32_t free_f = (used < pr->cap_frames) ? (pr->cap_frames - used) : 0U;
-    uint32_t to_write = (frames < free_f) ? frames : free_f;
-    if (to_write == 0U) {
-        return 0U;
-    }
-
-    uint32_t mask = pr->cap_frames - 1U;
-    uint32_t pos = head & mask;
-    uint32_t first = pr->cap_frames - pos;
-    if (first > to_write) {
-        first = to_write;
-    }
-    memcpy(pr->samples + (size_t)pos * BGM4_AUDIO_CHANNELS,
-           samples, (size_t)first * BGM4_AUDIO_CHANNELS * sizeof(int16_t));
-    if (to_write > first) {
-        memcpy(pr->samples,
-               samples + (size_t)first * BGM4_AUDIO_CHANNELS,
-               (size_t)(to_write - first) * BGM4_AUDIO_CHANNELS * sizeof(int16_t));
-    }
-    atomic_store_explicit(&pr->head_frames, head + to_write, memory_order_release);
-    return to_write;
+static void *ae_ma_malloc(size_t sz, void *ud) {
+    (void)ud;
+    return bgm4_tracked_alloc(sz);
 }
 
-static uint32_t pcm_ring_pop(bgm4_pcm_ring_t *pr, int16_t *dst, uint32_t max_frames) {
-    uint32_t head = atomic_load_explicit(&pr->head_frames, memory_order_acquire);
-    uint32_t tail = atomic_load_explicit(&pr->tail_frames, memory_order_relaxed);
-    uint32_t used = head - tail;
-    uint32_t to_read = (used < max_frames) ? used : max_frames;
-    if (to_read == 0U) {
-        return 0U;
-    }
-
-    uint32_t mask = pr->cap_frames - 1U;
-    uint32_t pos = tail & mask;
-    uint32_t first = pr->cap_frames - pos;
-    if (first > to_read) {
-        first = to_read;
-    }
-    memcpy(dst, pr->samples + (size_t)pos * BGM4_AUDIO_CHANNELS,
-           (size_t)first * BGM4_AUDIO_CHANNELS * sizeof(int16_t));
-    if (to_read > first) {
-        memcpy(dst + (size_t)first * BGM4_AUDIO_CHANNELS,
-               pr->samples, (size_t)(to_read - first) * BGM4_AUDIO_CHANNELS * sizeof(int16_t));
-    }
-    atomic_store_explicit(&pr->tail_frames, tail + to_read, memory_order_release);
-    return to_read;
+static void *ae_ma_realloc(void *p, size_t sz, void *ud) {
+    (void)ud;
+    return bgm4_tracked_realloc(p, sz);
 }
 
-static void pcm_ring_clear(bgm4_pcm_ring_t *pr) {
-    atomic_store_explicit(&pr->head_frames, 0U, memory_order_release);
-    atomic_store_explicit(&pr->tail_frames, 0U, memory_order_release);
+static void ae_ma_free(void *p, void *ud) {
+    (void)ud;
+    bgm4_tracked_free(p);
 }
+
+static void ae_wait_cmd_slice(bgm4_audio_engine_t *ae, long ns);
 
 static void ae_apply_volume(int16_t *pcm, uint32_t frames, int vol) {
     if (vol >= 100) {
@@ -444,39 +403,33 @@ static void ae_apply_volume(int16_t *pcm, uint32_t frames, int vol) {
     }
 }
 
-static void ae_drain_pcm_ring(bgm4_audio_engine_t *ae) {
-    for (;;) {
-        uint32_t got = pcm_ring_pop(&ae->pcm_ring, ae->drain_buf, BGM4_AUDIO_GRAIN_FRAMES);
-        if (got == 0U) {
-            break;
+static int ae_output_grain(bgm4_audio_engine_t *ae, const int16_t *pcm, uint32_t frames) {
+    uint32_t offset = 0U;
+    while (offset < frames) {
+        uint32_t chunk = frames - offset;
+        if (chunk > BGM4_AUDIO_GRAIN_FRAMES) {
+            chunk = BGM4_AUDIO_GRAIN_FRAMES;
         }
-        if (got < BGM4_AUDIO_GRAIN_FRAMES) {
-            memset(ae->drain_buf + (size_t)got * BGM4_AUDIO_CHANNELS, 0,
-                   (size_t)(BGM4_AUDIO_GRAIN_FRAMES - got) * BGM4_AUDIO_CHANNELS * sizeof(int16_t));
+        const int16_t *out_ptr = pcm + (size_t)offset * BGM4_AUDIO_CHANNELS;
+        if (chunk < BGM4_AUDIO_GRAIN_FRAMES) {
+            size_t copy_samples = (size_t)chunk * BGM4_AUDIO_CHANNELS;
+            size_t tail_samples = (size_t)(BGM4_AUDIO_GRAIN_FRAMES - chunk) * BGM4_AUDIO_CHANNELS;
+            memcpy(ae->drain_buf, out_ptr, copy_samples * sizeof(int16_t));
+            memset(ae->drain_buf + copy_samples, 0, tail_samples * sizeof(int16_t));
+            out_ptr = ae->drain_buf;
         }
         if (ae->ctx) {
-            int rc = bgm4_daemon_pcm_sink_write(ae->ctx, ae->drain_buf, got);
+            int rc = bgm4_daemon_pcm_sink_write(ae->ctx, out_ptr, chunk);
             if (rc < 0) {
                 bgm4_log(BGM4_LOG_WARN, "audio_engine: pcm sink write failed (%d)", rc);
+                ae_wait_cmd_slice(ae, AE_WAIT_SLICE_NS);
+                return rc;
             }
         }
-        atomic_fetch_add_explicit(&ae->frames_output, (uint64_t)got, memory_order_relaxed);
+        atomic_fetch_add_explicit(&ae->frames_output, (uint64_t)chunk, memory_order_relaxed);
+        offset += chunk;
     }
-}
-
-static void ae_emit_grain(bgm4_audio_engine_t *ae, const int16_t *pcm, uint32_t frames) {
-    uint32_t sent = 0U;
-    while (sent < frames) {
-        uint32_t n = pcm_ring_push(&ae->pcm_ring,
-                                   pcm + (size_t)sent * BGM4_AUDIO_CHANNELS,
-                                   frames - sent);
-        if (n == 0U) {
-            ae_drain_pcm_ring(ae);
-            continue;
-        }
-        sent += n;
-    }
-    ae_drain_pcm_ring(ae);
+    return 0;
 }
 
 /* ---- Miniaudio stream callbacks & codec mapping ---- */
@@ -922,7 +875,6 @@ static void ae_consume_pending_cmd(bgm4_audio_engine_t *ae) {
     pthread_mutex_unlock(&ae->cmd_mu);
 
     ae_close_decoder(ae);
-    pcm_ring_clear(&ae->pcm_ring);
 
     if (is_stop) {
         ae->state = AE_STATE_IDLE;
@@ -967,8 +919,15 @@ static void ae_step_init_decoder(bgm4_audio_engine_t *ae) {
     uint32_t avail = stream_ring_used_space(r, ae->active_epoch);
     int eof = atomic_load_explicit(&r->eof, memory_order_acquire);
     if (avail < AE_PREBUFFER_BYTES && !eof) {
-        ae_emit_grain(ae, ae->silence_buf, BGM4_AUDIO_GRAIN_FRAMES);
-        ae_wait_ring_15ms(ae, 1);
+        int src = ae_output_grain(ae, ae->silence_buf, BGM4_AUDIO_GRAIN_FRAMES);
+#ifdef __ORBIS__
+        /* Blocking sceAudioOutOutput already paces when src == 0; src < 0 already waited. */
+        (void)src;
+#else
+        if (src == 0) {
+            ae_wait_ring_15ms(ae, 1);
+        }
+#endif
         return;
     }
 
@@ -977,9 +936,22 @@ static void ae_step_init_decoder(bgm4_audio_engine_t *ae) {
         codec = (bgm4_audio_codec_t)atomic_load_explicit(&r->codec_hint, memory_order_acquire);
     }
 
+#ifndef MA_HAS_VORBIS
+    if (codec == BGM4_CODEC_VORBIS) {
+        bgm4_log(BGM4_LOG_ERROR, "audio_engine: vorbis unsupported (stb_vorbis not vendored)");
+        ae->state = AE_STATE_IDLE;
+        ae_report_error(ae, "vorbis codec unsupported");
+        return;
+    }
+#endif
+
     ma_decoder_config cfg = ma_decoder_config_init(
         ma_format_s16, BGM4_AUDIO_CHANNELS, BGM4_AUDIO_SAMPLE_RATE);
     cfg.encodingFormat = map_codec_hint(codec);
+    cfg.allocationCallbacks.onMalloc = ae_ma_malloc;
+    cfg.allocationCallbacks.onRealloc = ae_ma_realloc;
+    cfg.allocationCallbacks.onFree = ae_ma_free;
+    cfg.allocationCallbacks.pUserData = NULL;
 
     ma_result mr = ma_decoder_init(audio_engine_on_read, audio_engine_on_seek,
                                    ae, &cfg, &ae->decoder);
@@ -1017,8 +989,15 @@ static void ae_step_decode(bgm4_audio_engine_t *ae) {
     }
 
     if (atomic_load_explicit(&ae->paused, memory_order_acquire)) {
-        ae_emit_grain(ae, ae->silence_buf, BGM4_AUDIO_GRAIN_FRAMES);
-        ae_wait_cmd_slice(ae, AE_WAIT_SLICE_NS);
+        int src = ae_output_grain(ae, ae->silence_buf, BGM4_AUDIO_GRAIN_FRAMES);
+#ifdef __ORBIS__
+        /* Blocking sceAudioOutOutput already paces when src == 0; src < 0 already waited. */
+        (void)src;
+#else
+        if (src == 0) {
+            ae_wait_cmd_slice(ae, AE_WAIT_SLICE_NS);
+        }
+#endif
         return;
     }
 
@@ -1028,8 +1007,15 @@ static void ae_step_decode(bgm4_audio_engine_t *ae) {
     int eof = atomic_load_explicit(&ae->ring->eof, memory_order_acquire);
     if (avail == 0ULL && !eof) {
         atomic_fetch_add_explicit(&ae->underrun_count, 1, memory_order_relaxed);
-        ae_emit_grain(ae, ae->silence_buf, BGM4_AUDIO_GRAIN_FRAMES);
-        ae_wait_ring_15ms(ae, 1);
+        int src = ae_output_grain(ae, ae->silence_buf, BGM4_AUDIO_GRAIN_FRAMES);
+#ifdef __ORBIS__
+        /* Blocking sceAudioOutOutput already paces when src == 0; src < 0 already waited. */
+        (void)src;
+#else
+        if (src == 0) {
+            ae_wait_ring_15ms(ae, 1);
+        }
+#endif
         return;
     }
 
@@ -1044,17 +1030,15 @@ static void ae_step_decode(bgm4_audio_engine_t *ae) {
     if (got > 0) {
         int vol = atomic_load_explicit(&ae->volume, memory_order_relaxed);
         ae_apply_volume(ae->decode_buf, (uint32_t)got, vol);
-        ae_emit_grain(ae, ae->decode_buf, (uint32_t)got);
+        (void)ae_output_grain(ae, ae->decode_buf, (uint32_t)got);
         ae->decoded_frames += (uint64_t)got;
 
         if (ae->ctx && (ae->decoded_frames - ae->last_pos_report_frames) >= AE_POS_REPORT_FRAMES) {
-            bgm4_queue_state_t *qs = bgm4_daemon_queue(ae->ctx);
-            if (qs) {
-                bgm4_playback_state_t snap;
-                queue_state_get_snapshot(qs, &snap);
+            if (!ae_is_cancelled(ae) &&
+                atomic_load_explicit(&ae->ring->epoch, memory_order_acquire) == ae->active_epoch) {
                 uint32_t pos_ms = ae->base_pos_ms +
                     (uint32_t)((ae->decoded_frames * 1000ULL) / BGM4_AUDIO_SAMPLE_RATE);
-                queue_state_set_position(qs, pos_ms, snap.duration_ms);
+                bgm4_daemon_on_position(ae->ctx, ae->active_epoch, pos_ms);
             }
             ae->last_pos_report_frames = ae->decoded_frames;
         }
@@ -1137,29 +1121,19 @@ bgm4_audio_engine_t *audio_engine_create(bgm4_daemon_ctx_t *ctx, bgm4_stream_rin
     ae->used_flex = use_flex;
     ae->ctx = ctx;
     ae->ring = ring;
-    ae->pcm_ring.cap_frames = BGM4_PCM_RING_FRAMES;
-    ae->pcm_ring.samples = (int16_t *)ae_zalloc(
-        (size_t)BGM4_PCM_RING_FRAMES * BGM4_AUDIO_CHANNELS * sizeof(int16_t), use_flex);
-    if (!ae->pcm_ring.samples) {
-        ae_free_mem(ae, use_flex);
-        return NULL;
-    }
 
     if (pthread_mutex_init(&ae->state_mu, NULL) != 0) {
-        ae_free_mem(ae->pcm_ring.samples, use_flex);
         ae_free_mem(ae, use_flex);
         return NULL;
     }
     if (ae_cond_init_monotonic(&ae->state_cv, &ae->state_cv_monotonic) != 0) {
         pthread_mutex_destroy(&ae->state_mu);
-        ae_free_mem(ae->pcm_ring.samples, use_flex);
         ae_free_mem(ae, use_flex);
         return NULL;
     }
     if (pthread_mutex_init(&ae->cmd_mu, NULL) != 0) {
         pthread_cond_destroy(&ae->state_cv);
         pthread_mutex_destroy(&ae->state_mu);
-        ae_free_mem(ae->pcm_ring.samples, use_flex);
         ae_free_mem(ae, use_flex);
         return NULL;
     }
@@ -1167,13 +1141,10 @@ bgm4_audio_engine_t *audio_engine_create(bgm4_daemon_ctx_t *ctx, bgm4_stream_rin
         pthread_mutex_destroy(&ae->cmd_mu);
         pthread_cond_destroy(&ae->state_cv);
         pthread_mutex_destroy(&ae->state_mu);
-        ae_free_mem(ae->pcm_ring.samples, use_flex);
         ae_free_mem(ae, use_flex);
         return NULL;
     }
 
-    atomic_init(&ae->pcm_ring.head_frames, 0U);
-    atomic_init(&ae->pcm_ring.tail_frames, 0U);
     atomic_init(&ae->join_timed_out, 0);
     atomic_init(&ae->thread_done, 0);
     atomic_init(&ae->stop_requested, 0);
@@ -1210,7 +1181,6 @@ void audio_engine_destroy(bgm4_audio_engine_t *ae) {
     pthread_cond_destroy(&ae->state_cv);
     pthread_mutex_destroy(&ae->state_mu);
     int use_flex = ae->used_flex;
-    ae_free_mem(ae->pcm_ring.samples, use_flex);
     ae_free_mem(ae, use_flex);
 }
 
@@ -1359,6 +1329,10 @@ int audio_engine_decode_memory_wav_test(const uint8_t *wav_data, size_t wav_len,
     ma_decoder_config cfg = ma_decoder_config_init(
         ma_format_s16, BGM4_AUDIO_CHANNELS, BGM4_AUDIO_SAMPLE_RATE);
     cfg.encodingFormat = ma_encoding_format_wav;
+    cfg.allocationCallbacks.onMalloc = ae_ma_malloc;
+    cfg.allocationCallbacks.onRealloc = ae_ma_realloc;
+    cfg.allocationCallbacks.onFree = ae_ma_free;
+    cfg.allocationCallbacks.pUserData = NULL;
 
     ma_result mr = ma_decoder_init_memory(wav_data, wav_len, &cfg, dec);
     if (mr != MA_SUCCESS) {

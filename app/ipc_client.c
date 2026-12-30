@@ -50,6 +50,9 @@ struct bgm4_ipc_client {
 
     int wake_pipe[2];
     int stop_pipe[2];
+    pthread_mutex_t sync_mu;
+    pthread_cond_t sync_cv;
+    int active_sync_calls;
     pthread_t thread;
     int thread_started;
 
@@ -1094,7 +1097,11 @@ static void *ipc_client_thread(void *arg) {
 bgm4_ipc_client_t *ipc_client_create(const char *host, uint16_t port) {
     bgm4_ipc_client_t *cli = (bgm4_ipc_client_t *)calloc(1, sizeof(*cli));
     if (!cli) return NULL;
-    copy_str(cli->host, sizeof(cli->host), (host && host[0] != '\0') ? host : BGM4_IPC_HOST);
+    const char *eff_host = (host && host[0] != '\0') ? host : BGM4_IPC_HOST;
+    if (strcasecmp(eff_host, "localhost") == 0) {
+        eff_host = BGM4_IPC_HOST;
+    }
+    copy_str(cli->host, sizeof(cli->host), eff_host);
     cli->port = (port != 0) ? port : BGM4_IPC_PORT;
     cli->wake_pipe[0] = -1;
     cli->wake_pipe[1] = -1;
@@ -1112,7 +1119,31 @@ bgm4_ipc_client_t *ipc_client_create(const char *host, uint16_t port) {
     cli->queue = (bgm4_track_t *)calloc(BGM4_QUEUE_MAX_TRACKS, sizeof(bgm4_track_t));
     cli->library = (bgm4_track_t *)calloc(BGM4_QUEUE_MAX_TRACKS, sizeof(bgm4_track_t));
     cli->config = (bgm4_config_t *)calloc(1, sizeof(bgm4_config_t));
-    if (!cli->queue || !cli->library || !cli->config || pthread_mutex_init(&cli->mu, NULL) != 0) {
+    if (!cli->queue || !cli->library || !cli->config) {
+        free(cli->queue);
+        free(cli->library);
+        free(cli->config);
+        free(cli);
+        return NULL;
+    }
+    if (pthread_mutex_init(&cli->mu, NULL) != 0) {
+        free(cli->queue);
+        free(cli->library);
+        free(cli->config);
+        free(cli);
+        return NULL;
+    }
+    if (pthread_mutex_init(&cli->sync_mu, NULL) != 0) {
+        pthread_mutex_destroy(&cli->mu);
+        free(cli->queue);
+        free(cli->library);
+        free(cli->config);
+        free(cli);
+        return NULL;
+    }
+    if (pthread_cond_init(&cli->sync_cv, NULL) != 0) {
+        pthread_mutex_destroy(&cli->sync_mu);
+        pthread_mutex_destroy(&cli->mu);
         free(cli->queue);
         free(cli->library);
         free(cli->config);
@@ -1169,12 +1200,24 @@ int ipc_client_start(bgm4_ipc_client_t *cli) {
 }
 
 void ipc_client_stop(bgm4_ipc_client_t *cli) {
-    if (!cli || !cli->thread_started) return;
+    if (!cli) return;
+    pthread_mutex_lock(&cli->sync_mu);
     atomic_store_explicit(&cli->stop_requested, 1, memory_order_release);
+    pthread_mutex_unlock(&cli->sync_mu);
+
     write_pipe_byte(cli->stop_pipe[1]);
     write_pipe_byte(cli->wake_pipe[1]);
-    (void)pthread_join(cli->thread, NULL);
-    cli->thread_started = 0;
+    if (cli->thread_started) {
+        (void)pthread_join(cli->thread, NULL);
+        cli->thread_started = 0;
+    }
+
+    pthread_mutex_lock(&cli->sync_mu);
+    while (cli->active_sync_calls > 0) {
+        pthread_cond_wait(&cli->sync_cv, &cli->sync_mu);
+    }
+    pthread_mutex_unlock(&cli->sync_mu);
+
     if (cli->stop_pipe[0] >= 0) {
         close(cli->stop_pipe[0]);
         cli->stop_pipe[0] = -1;
@@ -1199,6 +1242,8 @@ void ipc_client_destroy(bgm4_ipc_client_t *cli) {
     for (uint32_t i = 0; i < CLI_CMD_RING_CAP; i++) {
         free(cli->cmds[i].body);
     }
+    pthread_cond_destroy(&cli->sync_cv);
+    pthread_mutex_destroy(&cli->sync_mu);
     pthread_mutex_destroy(&cli->mu);
     free(cli->queue);
     free(cli->library);
@@ -1360,7 +1405,24 @@ int ipc_client_request_refresh_library(bgm4_ipc_client_t *cli) {
 
 int ipc_client_sync_once(bgm4_ipc_client_t *cli) {
     if (!cli) return -EINVAL;
-    return sync_internal(cli, cli->stop_pipe[0]);
+    pthread_mutex_lock(&cli->sync_mu);
+    if (atomic_load_explicit(&cli->stop_requested, memory_order_acquire)) {
+        pthread_mutex_unlock(&cli->sync_mu);
+        return -ECANCELED;
+    }
+    cli->active_sync_calls++;
+    int stop_fd = cli->stop_pipe[0];
+    pthread_mutex_unlock(&cli->sync_mu);
+
+    int rc = sync_internal(cli, stop_fd);
+
+    pthread_mutex_lock(&cli->sync_mu);
+    cli->active_sync_calls--;
+    if (cli->active_sync_calls == 0) {
+        pthread_cond_broadcast(&cli->sync_cv);
+    }
+    pthread_mutex_unlock(&cli->sync_mu);
+    return rc;
 }
 
 int ipc_client_post_sync(bgm4_ipc_client_t *cli, const char *route, const char *json_body,
@@ -1373,9 +1435,27 @@ int ipc_client_post_sync(bgm4_ipc_client_t *cli, const char *route, const char *
         free(injected);
         return -EFBIG;
     }
+    pthread_mutex_lock(&cli->sync_mu);
+    if (atomic_load_explicit(&cli->stop_requested, memory_order_acquire)) {
+        pthread_mutex_unlock(&cli->sync_mu);
+        free(injected);
+        return -ECANCELED;
+    }
+    cli->active_sync_calls++;
+    int stop_fd = cli->stop_pipe[0];
+    pthread_mutex_unlock(&cli->sync_mu);
+
     int status = 0;
     int rc = http_exchange_auth(cli, "POST", route, effective,
-                                cli->stop_pipe[0], &status, NULL, NULL);
+                                stop_fd, &status, NULL, NULL);
+
+    pthread_mutex_lock(&cli->sync_mu);
+    cli->active_sync_calls--;
+    if (cli->active_sync_calls == 0) {
+        pthread_cond_broadcast(&cli->sync_cv);
+    }
+    pthread_mutex_unlock(&cli->sync_mu);
+
     free(injected);
     if (out_http_code) *out_http_code = status;
     if (rc != 0) return rc;

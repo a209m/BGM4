@@ -33,7 +33,7 @@
 #define BGM4_LOCAL_WAIT_POLL_MS 10
 #define BGM4_BROWSE_TIMEOUT_MS  5000L
 #define BGM4_LOADER_MAX_RETRIES 5U
-#define BGM4_SNIFF_BYTES        256U
+#define BGM4_SNIFF_BYTES        1024U
 #define BGM4_WAKE_JUMP_MS       15000ULL
 
 static const uint32_t k_reconnect_backoff_ms[BGM4_LOADER_MAX_RETRIES] = {
@@ -429,6 +429,8 @@ struct bgm4_net_loader {
     uint64_t active_range_base;
     uint64_t active_resume_offset;
     int active_expect_206;
+    int active_has_content_range;
+    uint64_t active_cr_start;
     uint64_t active_stream_start_ms;
     uint32_t reconnect_attempts;
     int reconnect_pending;
@@ -620,6 +622,112 @@ static int extract_content_type(const char *line, size_t len, char *out, size_t 
     return 1;
 }
 
+static int parse_content_range_start(const char *line, size_t len, uint64_t *out_start) {
+    static const char k_hdr[] = "content-range";
+    static const size_t k_hdr_len = sizeof(k_hdr) - 1U;
+    static const char k_unit[] = "bytes";
+    static const size_t k_unit_len = sizeof(k_unit) - 1U;
+    if (!line || !out_start || len <= k_hdr_len) {
+        return -1;
+    }
+    for (size_t i = 0; i < k_hdr_len; i++) {
+        if (tolower((unsigned char)line[i]) != k_hdr[i]) {
+            return -1;
+        }
+    }
+    size_t pos = k_hdr_len;
+    while (pos < len && (line[pos] == ' ' || line[pos] == '\t')) {
+        pos++;
+    }
+    if (pos >= len || line[pos] != ':') {
+        return -1;
+    }
+    pos++;
+    while (pos < len && (line[pos] == ' ' || line[pos] == '\t')) {
+        pos++;
+    }
+    if (len - pos <= k_unit_len) {
+        return 0;
+    }
+    for (size_t i = 0; i < k_unit_len; i++) {
+        if (tolower((unsigned char)line[pos + i]) != k_unit[i]) {
+            return 0;
+        }
+    }
+    pos += k_unit_len;
+    if (pos >= len || (line[pos] != ' ' && line[pos] != '\t')) {
+        return 0;
+    }
+    while (pos < len && (line[pos] == ' ' || line[pos] == '\t')) {
+        pos++;
+    }
+    if (pos >= len || !isdigit((unsigned char)line[pos])) {
+        return 0;
+    }
+    uint64_t start = 0;
+    while (pos < len && isdigit((unsigned char)line[pos])) {
+        uint64_t digit = (uint64_t)(line[pos] - '0');
+        if (start > (UINT64_MAX - digit) / 10ULL) {
+            return 0;
+        }
+        start = start * 10ULL + digit;
+        pos++;
+    }
+    if (pos >= len || line[pos] != '-') {
+        return 0;
+    }
+    pos++;
+    if (pos >= len || !isdigit((unsigned char)line[pos])) {
+        return 0;
+    }
+    uint64_t end = 0;
+    while (pos < len && isdigit((unsigned char)line[pos])) {
+        uint64_t digit = (uint64_t)(line[pos] - '0');
+        if (end > (UINT64_MAX - digit) / 10ULL) {
+            return 0;
+        }
+        end = end * 10ULL + digit;
+        pos++;
+    }
+    if (end < start) {
+        return 0;
+    }
+    if (pos >= len || line[pos] != '/') {
+        return 0;
+    }
+    pos++;
+    if (pos >= len) {
+        return 0;
+    }
+    if (line[pos] == '*') {
+        pos++;
+    } else if (isdigit((unsigned char)line[pos])) {
+        uint64_t total = 0;
+        while (pos < len && isdigit((unsigned char)line[pos])) {
+            uint64_t digit = (uint64_t)(line[pos] - '0');
+            if (total > (UINT64_MAX - digit) / 10ULL) {
+                return 0;
+            }
+            total = total * 10ULL + digit;
+            pos++;
+        }
+        if (start >= total || end >= total) {
+            return 0;
+        }
+    } else {
+        return 0;
+    }
+    while (pos < len && (line[pos] == ' ' || line[pos] == '\t' ||
+                         line[pos] == '\r' || line[pos] == '\n')) {
+        pos++;
+    }
+    if (pos != len) {
+        return 0;
+    }
+    *out_start = start;
+    return 1;
+}
+
 static int content_type_is_allowed(const char *mime) {
     if (!mime || mime[0] == '\0') {
         return 1; /* Omitted Content-Type allowed for raw ICY streams. */
@@ -802,6 +910,8 @@ static size_t stream_header_cb(char *ptr, size_t size, size_t nmemb, void *userd
         nl->active_http_code = 0;
         nl->active_content_type[0] = '\0';
         nl->active_content_type_invalid = 0;
+        nl->active_has_content_range = 0;
+        nl->active_cr_start = 0;
         return total;
     }
     if ((total == 2U && ptr[0] == '\r' && ptr[1] == '\n') ||
@@ -824,6 +934,18 @@ static size_t stream_header_cb(char *ptr, size_t size, size_t nmemb, void *userd
     if (extract_content_type(ptr, total, nl->active_content_type,
                              sizeof(nl->active_content_type))) {
         nl->active_content_type_invalid = !content_type_is_allowed(nl->active_content_type);
+        return total;
+    }
+    uint64_t cr_start = 0;
+    int cr_rc = parse_content_range_start(ptr, total, &cr_start);
+    if (cr_rc == 1) {
+        nl->active_has_content_range = 1;
+        nl->active_cr_start = cr_start;
+        return total;
+    }
+    if (cr_rc == 0) {
+        nl->active_has_content_range = 0;
+        nl->active_cr_start = 0;
         return total;
     }
     uint32_t metaint = 0;
@@ -857,11 +979,23 @@ static size_t stream_write_cb(char *ptr, size_t size, size_t nmemb, void *userda
     if (nl->active_http_code >= 400) {
         return 0;
     }
-    if (nl->active_expect_206 && nl->active_http_code != 206) {
-        nl->active_content_rejected = 1;
-        snprintf(nl->active_reject_reason, sizeof(nl->active_reject_reason),
-                 "resume requires HTTP 206 (got %ld)", nl->active_http_code);
-        return 0;
+    if (nl->active_http_code >= 300 && nl->active_http_code < 400) {
+        return total;
+    }
+    if (nl->active_expect_206) {
+        if (nl->active_http_code != 206) {
+            nl->active_content_rejected = 1;
+            snprintf(nl->active_reject_reason, sizeof(nl->active_reject_reason),
+                     "resume requires HTTP 206 (got %ld)", nl->active_http_code);
+            return 0;
+        }
+        if (!nl->active_has_content_range ||
+            nl->active_cr_start != nl->active_range_base) {
+            nl->active_content_rejected = 1;
+            snprintf(nl->active_reject_reason, sizeof(nl->active_reject_reason),
+                     "content-range start mismatch");
+            return 0;
+        }
     }
     if (nl->active_content_type_invalid) {
         nl->active_content_rejected = 1;
@@ -974,6 +1108,8 @@ static void close_active_stream(bgm4_net_loader_t *nl) {
     nl->active_seek_ms = 0;
     nl->active_range_base = 0;
     nl->active_expect_206 = 0;
+    nl->active_has_content_range = 0;
+    nl->active_cr_start = 0;
     nl->active_stream_start_ms = 0;
     nl->local_file_size = 0;
     nl->local_eof_reached = 0;
@@ -1100,6 +1236,8 @@ static int open_http_stream(bgm4_net_loader_t *nl, const bgm4_track_t *track,
     nl->active_http_code = 0;
     nl->active_content_type[0] = '\0';
     nl->active_content_type_invalid = 0;
+    nl->active_has_content_range = 0;
+    nl->active_cr_start = 0;
     nl->active_content_rejected = 0;
     nl->active_reject_reason[0] = '\0';
     nl->active_sniff_len = 0;
@@ -1129,12 +1267,14 @@ static int open_http_stream(bgm4_net_loader_t *nl, const bgm4_track_t *track,
     BGM4_SETOPT_GOTO(eh, CURLOPT_HTTP200ALIASES, nl->active_http200_aliases,
                      nl->active_errbuf, fail);
 
-    nl->active_headers = curl_slist_append(NULL, "Icy-MetaData: 1");
-    if (!nl->active_headers) {
-        snprintf(nl->active_errbuf, sizeof(nl->active_errbuf), "curl_slist_append failed");
-        goto fail;
+    if (track->source == BGM4_SOURCE_ICY) {
+        nl->active_headers = curl_slist_append(NULL, "Icy-MetaData: 1");
+        if (!nl->active_headers) {
+            snprintf(nl->active_errbuf, sizeof(nl->active_errbuf), "curl_slist_append failed");
+            goto fail;
+        }
+        BGM4_SETOPT_GOTO(eh, CURLOPT_HTTPHEADER, nl->active_headers, nl->active_errbuf, fail);
     }
-    BGM4_SETOPT_GOTO(eh, CURLOPT_HTTPHEADER, nl->active_headers, nl->active_errbuf, fail);
 
     nl->active_range_base = 0;
     nl->active_expect_206 = 0;
@@ -1344,7 +1484,7 @@ static void drain_multi_messages(bgm4_net_loader_t *nl) {
                      "rejected content-type: %.38s", nl->active_content_type);
         }
         if (!cancelled && !rejected && res == CURLE_OK &&
-            (http_code == 0 || (http_code >= 200 && http_code < 400)) &&
+            (http_code == 0 || (http_code >= 200 && http_code < 300)) &&
             !nl->active_sniff_done && nl->active_sniff_len > 0) {
             const char *reason = NULL;
             if (sniff_payload(nl->active_sniff_buf, nl->active_sniff_len, 1, &reason) == SNIFF_REJECT) {
@@ -1361,11 +1501,18 @@ static void drain_multi_messages(bgm4_net_loader_t *nl) {
         uint32_t seek_ms = nl->active_seek_ms;
         uint64_t range_base = nl->active_range_base;
         int expect_206 = nl->active_expect_206;
-        if (!cancelled && !rejected && expect_206 && res == CURLE_OK &&
-            http_code != 206 && http_code < 400) {
-            rejected = 1;
-            snprintf(reject_reason, sizeof(reject_reason),
-                     "resume requires HTTP 206 (got %ld)", http_code);
+        int has_cr = nl->active_has_content_range;
+        uint64_t cr_start = nl->active_cr_start;
+        if (!cancelled && !rejected && expect_206 && res == CURLE_OK) {
+            if (http_code != 206 && http_code < 300) {
+                rejected = 1;
+                snprintf(reject_reason, sizeof(reject_reason),
+                         "resume requires HTTP 206 (got %ld)", http_code);
+            } else if (http_code == 206 && (!has_cr || cr_start != range_base)) {
+                rejected = 1;
+                snprintf(reject_reason, sizeof(reject_reason),
+                         "content-range start mismatch");
+            }
         }
         uint64_t bytes_received = nl->active_bytes_received;
         int has_track = nl->active_has_track;
@@ -1389,7 +1536,7 @@ static void drain_multi_messages(bgm4_net_loader_t *nl) {
             nl->active_resume_offset = 0;
             report_stream_error(nl, epoch,
                                 reject_reason[0] != '\0' ? reject_reason : "rejected stream payload");
-        } else if (res == CURLE_OK && (http_code == 0 || (http_code >= 200 && http_code < 400))) {
+        } else if (res == CURLE_OK && (http_code == 0 || (http_code >= 200 && http_code < 300))) {
             nl->reconnect_attempts = 0;
             nl->reconnect_pending = 0;
             nl->active_resume_offset = 0;
@@ -1398,7 +1545,7 @@ static void drain_multi_messages(bgm4_net_loader_t *nl) {
             } else {
                 stream_ring_set_eof(nl->ring, epoch);
             }
-        } else if (http_code >= 400) {
+        } else if (http_code >= 300) {
             nl->reconnect_attempts = 0;
             nl->reconnect_pending = 0;
             nl->active_resume_offset = 0;

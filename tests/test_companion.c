@@ -185,6 +185,9 @@ static void test_queue_state_caps_and_redaction(void) {
 
     assert(queue_state_toggle_shuffle(qs) == 1);
     assert(queue_state_cycle_repeat(qs) == BGM4_REPEAT_ONE);
+    int removed_cur = 99;
+    assert(queue_state_remove(qs, 0, &removed_cur) == 0 && removed_cur == 1);
+    assert(queue_state_remove(qs, 0, &removed_cur) == 0 && removed_cur == 1);
     assert(queue_state_flush_if_dirty(qs, 1) == 0);
 
     char *state_json = NULL;
@@ -494,12 +497,16 @@ static void test_net_loader_errors_retry_and_wake(void) {
     } while (now_ms() < dl);
     assert(reqs >= 2 && (now_ms() - retry_t0) >= 450ULL && atomic_load(&sink.frames_written) >= 1024);
 
-    /* 3c. Non-ICY mid-track CURLE_RECV_ERROR (56) resumes cleanly with HTTP 206 */
+    /* 3c. Non-ICY mid-track CURLE_RECV_ERROR (56) resumes cleanly with HTTP 206 + Content-Range */
     assert(wav_len > 4096U);
+    char cr_hdr[128];
+    snprintf(cr_hdr, sizeof(cr_hdr),
+             "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4096-%zu/%zu\r\n\r\n",
+             wav_len - 1U, wav_len);
     mock_curl_reset();
     assert(mock_curl_add_route_ex("resume206.example", "HTTP/1.1 200 OK\r\n\r\n",
                                   wav, 4096U, 200, 2048, 0, CURLE_RECV_ERROR, 1, NULL) == 0);
-    assert(mock_curl_add_route_ex("resume206.example", "HTTP/1.1 206 Partial Content\r\n\r\n",
+    assert(mock_curl_add_route_ex("resume206.example", cr_hdr,
                                   wav + 4096U, wav_len - 4096U, 206, 4096, 0, CURLE_OK, 0, NULL) == 0);
     atomic_store(&sink.frames_written, 0);
     memset(&t, 0, sizeof(t));
@@ -524,9 +531,9 @@ static void test_net_loader_errors_retry_and_wake(void) {
     mock_curl_reset();
     assert(mock_curl_add_route_ex("resume0b.example", "HTTP/1.1 200 OK\r\n\r\n",
                                   wav, 4096U, 200, 2048, 0, CURLE_RECV_ERROR, 1, NULL) == 0);
-    assert(mock_curl_add_route_ex("resume0b.example", "HTTP/1.1 206 Partial Content\r\n\r\n",
+    assert(mock_curl_add_route_ex("resume0b.example", cr_hdr,
                                   NULL, 0, 206, 64, 0, CURLE_COULDNT_CONNECT, 1, NULL) == 0);
-    assert(mock_curl_add_route_ex("resume0b.example", "HTTP/1.1 206 Partial Content\r\n\r\n",
+    assert(mock_curl_add_route_ex("resume0b.example", cr_hdr,
                                   wav + 4096U, wav_len - 4096U, 206, 4096, 0, CURLE_OK, 0, NULL) == 0);
     atomic_store(&sink.frames_written, 0);
     memset(&t, 0, sizeof(t));
@@ -545,6 +552,71 @@ static void test_net_loader_errors_retry_and_wake(void) {
     assert(reqs >= 3 && atomic_load(&sink.frames_written) >= 1024);
     mock_curl_get_last_range(last_range, sizeof(last_range));
     assert(strcmp(last_range, "4096-") == 0);
+
+    /* 3c3. Mismatched Content-Range start on HTTP 206 rejects cleanly */
+    char bad_cr_hdr[128];
+    snprintf(bad_cr_hdr, sizeof(bad_cr_hdr),
+             "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-%zu/%zu\r\n\r\n",
+             wav_len - 1U, wav_len);
+    mock_curl_reset();
+    assert(mock_curl_add_route_ex("badcr.example", "HTTP/1.1 200 OK\r\n\r\n",
+                                  wav, 4096U, 200, 2048, 0, CURLE_RECV_ERROR, 1, NULL) == 0);
+    assert(mock_curl_add_route_ex("badcr.example", bad_cr_hdr,
+                                  wav, wav_len, 206, 4096, 0, CURLE_OK, 0, NULL) == 0);
+    memset(&t, 0, sizeof(t));
+    strcpy(t.id, "badcr");
+    t.source = BGM4_SOURCE_SUBSONIC;
+    t.codec = BGM4_CODEC_WAV;
+    strcpy(t.url, "https://badcr.example/track.wav");
+    assert(bgm4_daemon_cmd_play_track(ctx, &t, 0) == 0);
+    dl = now_ms() + 2500;
+    do {
+        queue_state_get_snapshot(bgm4_daemon_queue(ctx), &st);
+        mock_curl_get_extra_stats(&reqs, &fresh);
+        if (reqs >= 2 && st.status == BGM4_STATUS_ERROR) break;
+        struct timespec ts = { 0, 20000000L };
+        nanosleep(&ts, NULL);
+    } while (now_ms() < dl);
+    assert(reqs >= 2 && st.status == BGM4_STATUS_ERROR &&
+           strstr(st.last_error, "content-range") != NULL);
+
+    /* 3c4. Unhandled HTTP 302 rejects cleanly as stream error */
+    mock_curl_reset();
+    assert(mock_curl_add_route("redir302.example", "HTTP/1.1 302 Found\r\n\r\n",
+                               (const uint8_t *)"<html>move</html>", 17, 302, 64, 0, CURLE_OK) == 0);
+    memset(&t, 0, sizeof(t));
+    strcpy(t.id, "r302");
+    t.source = BGM4_SOURCE_ICY;
+    t.codec = BGM4_CODEC_WAV;
+    strcpy(t.url, "https://redir302.example/live");
+    assert(bgm4_daemon_cmd_play_track(ctx, &t, 0) == 0);
+    dl = now_ms() + 1500;
+    do {
+        queue_state_get_snapshot(bgm4_daemon_queue(ctx), &st);
+        if (st.status == BGM4_STATUS_ERROR) break;
+        struct timespec ts = { 0, 10000000L };
+        nanosleep(&ts, NULL);
+    } while (now_ms() < dl);
+    assert(st.status == BGM4_STATUS_ERROR && strstr(st.last_error, "302") != NULL);
+
+    /* 3c5. Vorbis fails fast when stb_vorbis is not vendored */
+    mock_curl_reset();
+    assert(mock_curl_add_route("ogg.example", "HTTP/1.1 200 OK\r\n\r\n",
+                               wav, wav_len, 200, 4096, 0, CURLE_OK) == 0);
+    memset(&t, 0, sizeof(t));
+    strcpy(t.id, "ogg1");
+    t.source = BGM4_SOURCE_SUBSONIC;
+    t.codec = BGM4_CODEC_VORBIS;
+    strcpy(t.url, "https://ogg.example/t.ogg");
+    assert(bgm4_daemon_cmd_play_track(ctx, &t, 0) == 0);
+    dl = now_ms() + 1500;
+    do {
+        queue_state_get_snapshot(bgm4_daemon_queue(ctx), &st);
+        if (st.status == BGM4_STATUS_ERROR) break;
+        struct timespec ts = { 0, 10000000L };
+        nanosleep(&ts, NULL);
+    } while (now_ms() < dl);
+    assert(st.status == BGM4_STATUS_ERROR && strstr(st.last_error, "vorbis") != NULL);
 
     /* 3d. Non-ICY mid-track resume rejects HTTP 200 when 206 is required */
     mock_curl_reset();
@@ -625,6 +697,15 @@ static void test_net_loader_errors_retry_and_wake(void) {
     assert(stream_ring_used_space(r, ep) == 4U);
     assert(stream_ring_used_space(r, ep + 1U) == 0U);
     assert(stream_ring_free_space(r, ep + 1U) == 0U);
+
+    /* 5. Sticky CORE_EVENT_TERMINATE survives ring overflow */
+    bgm4_music_core_t *mc = bgm4_daemon_music_core(ctx);
+    music_core_inject_event(mc, BGM4_PANEL_EVENT_TERMINATE, 0);
+    for (int i = 0; i < 40; i++) {
+        music_core_inject_event(mc, BGM4_PANEL_EVENT_NEXT, i);
+    }
+    bgm4_panel_event_t pev;
+    assert(music_core_poll_event(mc, &pev, 0) == 1 && pev.type == BGM4_PANEL_EVENT_TERMINATE);
 
     assert(bgm4_daemon_stop(ctx, 2200) == 0);
     bgm4_daemon_destroy(ctx);

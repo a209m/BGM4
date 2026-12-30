@@ -58,6 +58,9 @@ for f in "${EBOOT_ELF}" "${EBOOT2_ELF}" "${SFO_JSON}" "${ICON0_PATH}"; do
     fi
 done
 
+mkdir -p "${OUT_DIR}"
+OUT_DIR="$(cd "${OUT_DIR}" && pwd)"
+
 STAGE_DIR="${OUT_DIR}/stage"
 WORK_DIR="${OUT_DIR}/work"
 GP4_PATH="${OUT_DIR}/bgm4.gp4"
@@ -67,11 +70,20 @@ rm -rf "${STAGE_DIR}" "${WORK_DIR}"
 mkdir -p "${STAGE_DIR}/sce_sys" "${WORK_DIR}"
 cp "${ICON0_PATH}" "${STAGE_DIR}/sce_sys/icon0.png"
 
+FSELF_HELP="$("${CREATE_FSELF}" --help 2>&1 || true)"
+FSELF_EXTRA_ARGS=()
+if [[ "${FSELF_HELP}" == *"--fwversion"* ]]; then
+    FSELF_EXTRA_ARGS+=(--fwversion "${FSELF_FWVERSION:-0x09000000}")
+fi
+if [[ "${FSELF_HELP}" == *"--appversion"* ]]; then
+    FSELF_EXTRA_ARGS+=(--appversion "${FSELF_APPVERSION:-0x00010000}")
+fi
+
 # Convert both companion (eboot2.elf) and UI app (eboot.elf) into signed FSELFs.
 "${CREATE_FSELF}" -in="${EBOOT_ELF}" -out="${WORK_DIR}/eboot.oelf" \
-    --eboot "${STAGE_DIR}/eboot.bin" --paid 0x3800000000000011
+    --eboot "${STAGE_DIR}/eboot.bin" --paid 0x3800000000000011 "${FSELF_EXTRA_ARGS[@]+"${FSELF_EXTRA_ARGS[@]}"}"
 "${CREATE_FSELF}" -in="${EBOOT2_ELF}" -out="${WORK_DIR}/eboot2.oelf" \
-    --eboot "${STAGE_DIR}/eboot2.bin" --paid 0x3800000000000011
+    --eboot "${STAGE_DIR}/eboot2.bin" --paid 0x3800000000000011 "${FSELF_EXTRA_ARGS[@]+"${FSELF_EXTRA_ARGS[@]}"}"
 
 # Generate sce_sys/param.sfo deterministically from pkg/param.sfo.json.
 python3 - "${SFO_JSON}" "${STAGE_DIR}/sce_sys/param.sfo" <<'PY'
@@ -144,14 +156,19 @@ PY
 CONTENT_ID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["CONTENT_ID"])' "${SFO_JSON}")"
 TIMESTAMP="$(date -u '+%Y-%m-%d %H:%M:%S')"
 
-cat > "${GP4_PATH}" <<EOF
-<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+python3 - "${GP4_PATH}" "${TIMESTAMP}" "${CONTENT_ID}" "${STAGE_DIR}" <<'PY'
+import sys
+from xml.sax.saxutils import escape, quoteattr
+
+gp4_path, timestamp, content_id, stage_dir = sys.argv[1:5]
+
+xml = f"""<?xml version="1.0" encoding="utf-8" standalone="yes"?>
 <psproject fmt="gp4" version="1000">
   <volume>
     <volume_type>pkg_ps4_app</volume_type>
     <volume_id>PS4VOLUME</volume_id>
-    <volume_ts>${TIMESTAMP}</volume_ts>
-    <package content_id="${CONTENT_ID}" passcode="00000000000000000000000000000000" storage_type="digital50" app_type="full"/>
+    <volume_ts>{escape(timestamp)}</volume_ts>
+    <package content_id={quoteattr(content_id)} passcode="00000000000000000000000000000000" storage_type="digital50" app_type="full"/>
     <chunk_info chunk_count="1" scenario_count="1">
       <chunks>
         <chunk id="0" layer_no="0" label="Chunk #0"/>
@@ -162,16 +179,19 @@ cat > "${GP4_PATH}" <<EOF
     </chunk_info>
   </volume>
   <files img_no="0">
-    <file targ_path="eboot.bin" orig_path="${STAGE_DIR}/eboot.bin"/>
-    <file targ_path="eboot2.bin" orig_path="${STAGE_DIR}/eboot2.bin"/>
-    <file targ_path="sce_sys/param.sfo" orig_path="${STAGE_DIR}/sce_sys/param.sfo"/>
-    <file targ_path="sce_sys/icon0.png" orig_path="${STAGE_DIR}/sce_sys/icon0.png"/>
+    <file targ_path="eboot.bin" orig_path={quoteattr(f"{stage_dir}/eboot.bin")}/>
+    <file targ_path="eboot2.bin" orig_path={quoteattr(f"{stage_dir}/eboot2.bin")}/>
+    <file targ_path="sce_sys/param.sfo" orig_path={quoteattr(f"{stage_dir}/sce_sys/param.sfo")}/>
+    <file targ_path="sce_sys/icon0.png" orig_path={quoteattr(f"{stage_dir}/sce_sys/icon0.png")}/>
   </files>
   <rootdir>
     <dir targ_name="sce_sys"/>
   </rootdir>
 </psproject>
-EOF
+"""
+with open(gp4_path, "w", encoding="utf-8") as out:
+    out.write(xml)
+PY
 
 rm -f "${PKG_PATH}"
 if [[ "${PKG_TOOL_KIND}" == "orbis-pub-cmd" ]]; then

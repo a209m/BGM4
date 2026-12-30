@@ -246,8 +246,8 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    /* Software renderer strictly (flags = 0). */
-    SDL_Renderer *renderer = SDL_CreateRenderer(window, -1, 0);
+    /* Software renderer strictly. */
+    SDL_Renderer *renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_SOFTWARE);
     if (!renderer) {
         bgm4_log(BGM4_LOG_ERROR, "SDL_CreateRenderer failed: %s", SDL_GetError());
         SDL_DestroyWindow(window);
@@ -261,10 +261,10 @@ int main(int argc, char **argv) {
     ImGuiIO &io = ImGui::GetIO();
     io.IniFilename = nullptr;
     io.LogFilename = nullptr;
-    io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
 
     bgm4_ui_apply_theme();
     ImGui_ImplSDL2_InitForSDLRenderer(window, renderer);
+    ImGui_ImplSDL2_SetGamepadMode(ImGui_ImplSDL2_GamepadMode_Manual);
     ImGui_ImplSDLRenderer2_Init(renderer);
 
     bgm4_ipc_client_t *cli = ipc_client_create(BGM4_IPC_HOST, BGM4_IPC_PORT);

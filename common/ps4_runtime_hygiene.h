@@ -77,6 +77,7 @@ void *bgm4_heap_alloc(size_t size);
 void *bgm4_heap_calloc(size_t count, size_t size);
 void bgm4_heap_free(void *ptr);
 void *bgm4_tracked_alloc(size_t size);
+void *bgm4_tracked_realloc(void *ptr, size_t size);
 void bgm4_tracked_free(void *ptr);
 void bgm4_heap_stats(bgm4_heap_stats_t *out);
 

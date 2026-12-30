@@ -73,9 +73,15 @@ int main(void) {
     assert(strcmp(san, "badid01_ok-2") == 0);
     assert(bgm4_sanitize_id("///", san, sizeof(san)) == -EINVAL);
 
-    /* Atomic write + bounded read (consecutive monotonic .tmp.<pid>.<seq> writes) */
+    /* Atomic write + EEXIST retry + bounded read */
+    char stale_tmp[640];
+    snprintf(stale_tmp, sizeof(stale_tmp), "%s.tmp.%ld.1", bgm4_path_state(), (long)getpid());
+    FILE *stf = fopen(stale_tmp, "wb");
+    assert(stf != NULL);
+    fclose(stf);
     const char *payload = "{\"ok\":true}";
     assert(bgm4_atomic_write_file(bgm4_path_state(), payload, strlen(payload), 0644) == 0);
+    unlink(stale_tmp);
     const char *payload2 = "{\"ok\":true,\"seq\":2}";
     assert(bgm4_atomic_write_file(bgm4_path_state(), payload2, strlen(payload2), 0644) == 0);
     char state_copy[320];
@@ -123,6 +129,16 @@ int main(void) {
     assert(st.used_bytes == 0);
     assert(bgm4_tracked_alloc(BGM4_TRACKED_EXT_BUDGET + 1U) == NULL);
     assert(bgm4_tracked_alloc(BGM4_TRACKED_EXT_BUDGET) == NULL);
+    void *rp = bgm4_tracked_realloc(NULL, 64);
+    assert(rp != NULL && ((uintptr_t)rp & 15U) == 0U);
+    memcpy(rp, "BGM4REALLOC", 12);
+    void *rp2 = bgm4_tracked_realloc(rp, 512);
+    assert(rp2 != NULL && ((uintptr_t)rp2 & 15U) == 0U && memcmp(rp2, "BGM4REALLOC", 12) == 0);
+    assert(bgm4_tracked_realloc(rp2, BGM4_TRACKED_EXT_BUDGET) == NULL);
+    assert(memcmp(rp2, "BGM4REALLOC", 12) == 0);
+    void *rp3 = bgm4_tracked_realloc(rp2, 16);
+    assert(rp3 != NULL && ((uintptr_t)rp3 & 15U) == 0U && memcmp(rp3, "BGM4REALLOC", 12) == 0);
+    assert(bgm4_tracked_realloc(rp3, 0) == NULL);
     bgm4_heap_stats(&st);
     assert(st.used_bytes == 0);
     assert(bgm4_thread_spawn(NULL, 0, "bad", log_worker, NULL) < 0);

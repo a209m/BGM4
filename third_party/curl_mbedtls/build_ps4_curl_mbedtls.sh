@@ -17,9 +17,17 @@ fi
 CC="${CC:-clang}"
 AR="${AR:-llvm-ar}"
 RANLIB="${RANLIB:-llvm-ranlib}"
+LD="${LD:-ld.lld}"
+NM="${NM:-llvm-nm}"
+STRIP="${STRIP:-llvm-strip}"
+OBJDUMP="${OBJDUMP:-llvm-objdump}"
+PKG_CONFIG=false
+PKG_CONFIG_LIBDIR=""
+export LD NM STRIP OBJDUMP PKG_CONFIG PKG_CONFIG_LIBDIR
 
 ORBIS_CFLAGS="-target x86_64-pc-freebsd12-elf -march=btver2 -fPIC -fno-plt -ffunction-sections -fdata-sections -funwind-tables -D__ORBIS__ -DBGM4_PS4=1 -O2 -isysroot ${OO_PS4_TOOLCHAIN} -isystem ${OO_PS4_TOOLCHAIN}/include"
-ORBIS_LDFLAGS="-target x86_64-pc-freebsd12-elf -fuse-ld=lld -L${OO_PS4_TOOLCHAIN}/lib -Wl,-z,max-page-size=0x4000 -Wl,-z,common-page-size=0x4000"
+# Safe to include -pie/-nostdlib/crt1.o because --disable-shared is enforced below.
+ORBIS_LDFLAGS="-target x86_64-pc-freebsd12-elf -fuse-ld=lld -L${OO_PS4_TOOLCHAIN}/lib -Wl,-z,max-page-size=0x4000 -Wl,-z,common-page-size=0x4000 -pie -nostdlib ${OO_PS4_TOOLCHAIN}/lib/crt1.o"
 
 # Prefix ABI check: Orbis pthread_*attr_t must be exactly 8 bytes.
 # shellcheck disable=SC2086
@@ -60,15 +68,30 @@ PY
 rm -rf "${MBEDTLS_BUILD_DIR}"
 mkdir -p "${MBEDTLS_BUILD_DIR}" "${INSTALL_DIR}"
 
+# Enable pthread threading support via MBEDTLS_USER_CONFIG_FILE.
+cat > "${MBEDTLS_BUILD_DIR}/bgm4_mbedtls_user_config.h" <<'EOF'
+#ifndef BGM4_MBEDTLS_USER_CONFIG_H
+#define BGM4_MBEDTLS_USER_CONFIG_H
+
+#define MBEDTLS_THREADING_C
+#define MBEDTLS_THREADING_PTHREAD
+
+#endif
+EOF
+
 cmake -S "${MBEDTLS_SRC_DIR}" -B "${MBEDTLS_BUILD_DIR}" \
     -DCMAKE_SYSTEM_NAME=FreeBSD \
     -DCMAKE_SYSTEM_PROCESSOR=x86_64 \
     -DCMAKE_CROSSCOMPILING=TRUE \
     -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
     -DCMAKE_C_COMPILER="${CC}" \
+    -DCMAKE_LINKER="${LD}" \
     -DCMAKE_AR="${AR}" \
     -DCMAKE_RANLIB="${RANLIB}" \
-    -DCMAKE_C_FLAGS="${ORBIS_CFLAGS}" \
+    -DCMAKE_NM="${NM}" \
+    -DCMAKE_STRIP="${STRIP}" \
+    -DCMAKE_OBJDUMP="${OBJDUMP}" \
+    -DCMAKE_C_FLAGS="${ORBIS_CFLAGS} -DMBEDTLS_USER_CONFIG_FILE='\"${MBEDTLS_BUILD_DIR}/bgm4_mbedtls_user_config.h\"'" \
     -DCMAKE_INSTALL_PREFIX="${INSTALL_DIR}" \
     -DUSE_STATIC_MBEDTLS_LIBRARY=ON \
     -DUSE_SHARED_MBEDTLS_LIBRARY=OFF \
@@ -90,7 +113,25 @@ pushd "${CURL_BUILD_DIR}" >/dev/null
     --enable-static \
     --disable-shared \
     --enable-http \
+    --enable-threaded-resolver \
     --with-mbedtls="${INSTALL_DIR}" \
+    --without-zlib \
+    --without-brotli \
+    --without-zstd \
+    --without-libidn2 \
+    --without-libpsl \
+    --without-nghttp2 \
+    --without-librtmp \
+    --without-libssh2 \
+    --without-libssh \
+    --without-gssapi \
+    --without-ca-bundle \
+    --without-ca-path \
+    --disable-ares \
+    --disable-unix-sockets \
+    --disable-ntlm \
+    --disable-libcurl-option \
+    --disable-docs \
     --disable-ftp \
     --disable-ldap \
     --disable-ldaps \
@@ -107,10 +148,17 @@ pushd "${CURL_BUILD_DIR}" >/dev/null
     --disable-file \
     --disable-manual \
     CC="${CC}" \
+    LD="${LD}" \
     AR="${AR}" \
     RANLIB="${RANLIB}" \
+    NM="${NM}" \
+    STRIP="${STRIP}" \
+    OBJDUMP="${OBJDUMP}" \
+    PKG_CONFIG="${PKG_CONFIG}" \
+    PKG_CONFIG_LIBDIR="${PKG_CONFIG_LIBDIR}" \
     CFLAGS="${ORBIS_CFLAGS} -I${INSTALL_DIR}/include" \
-    LDFLAGS="${ORBIS_LDFLAGS} -L${INSTALL_DIR}/lib"
+    LDFLAGS="${ORBIS_LDFLAGS} -L${INSTALL_DIR}/lib" \
+    LIBS="-lc -lkernel"
 
 make -j"${JOBS}"
 make install

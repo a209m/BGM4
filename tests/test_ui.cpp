@@ -142,8 +142,7 @@ int main() {
     ImGuiIO &io = ImGui::GetIO();
     io.IniFilename = nullptr;
     io.LogFilename = nullptr;
-    io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
-    assert((io.ConfigFlags & ImGuiConfigFlags_NavEnableGamepad) != 0);
+    assert((io.ConfigFlags & ImGuiConfigFlags_NavEnableGamepad) == 0);
     io.DisplaySize = ImVec2(static_cast<float>(BGM4_UI_WIDTH),
                             static_cast<float>(BGM4_UI_HEIGHT));
 
@@ -227,7 +226,13 @@ int main() {
     bgm4_ui_sync_from_clients(ui.get(), cli, nullptr);
     ipc_client_destroy(cli);
 
-    /* Render every single view headlessly under ImGui */
+    /* Render every single view headlessly under ImGui with 1,000-row clipped library */
+    ui->library_count = BGM4_QUEUE_MAX_TRACKS;
+    for (uint32_t i = 0; i < BGM4_QUEUE_MAX_TRACKS; ++i) {
+        std::snprintf(ui->library[i].id, sizeof(ui->library[i].id), "lib_%u", i);
+        std::snprintf(ui->library[i].title, sizeof(ui->library[i].title), "Track %u", i);
+    }
+    ui->selected_row = 500;
     for (int v = 0; v < BGM4_VIEW_COUNT; v++) {
         ui->active_view = static_cast<bgm4_ui_view_t>(v);
         ImGui::NewFrame();
@@ -236,6 +241,21 @@ int main() {
         ImDrawData *dd = ImGui::GetDrawData();
         assert(dd != nullptr && dd->TotalVtxCount > 0);
     }
+
+    /* Bookmark not in queue does not seek or overwrite position_ms */
+    ui->queue_count = 0;
+    ui->config.bookmark_count = 1;
+    std::strcpy(ui->config.bookmarks[0].track_id, "missing_id");
+    std::strcpy(ui->config.bookmarks[0].title, "Missing");
+    ui->config.bookmarks[0].position_ms = 99999;
+    ui->state.position_ms = 1234;
+    ui->active_view = BGM4_VIEW_BOOKMARKS;
+    ui->selected_row = 0;
+    in = bgm4_input_t{};
+    in.cross = 1;
+    assert(bgm4_ui_handle_input(ui.get(), &in, nullptr, nullptr) == 1);
+    assert(ui->state.position_ms == 1234);
+    assert(std::strcmp(ui->status_toast, "Bookmarked track not in queue") == 0);
 
     test_ui_rev_sync_regression();
     ImGui::DestroyContext();
