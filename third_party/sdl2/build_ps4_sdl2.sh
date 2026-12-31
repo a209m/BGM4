@@ -46,15 +46,19 @@ PKG_CONFIG_LIBDIR=""
 export LD NM STRIP OBJDUMP PKG_CONFIG PKG_CONFIG_LIBDIR
 
 LD_PATH="${LD}"
-ORBIS_CFLAGS=(
+ORBIS_CCFLAGS=(
     -target x86_64-pc-freebsd12-elf
     -march=btver2
     -fPIC -fno-plt -ffunction-sections -fdata-sections -funwind-tables
-    -D__ORBIS__ -DBGM4_PS4=1 -O2
+    -O2
+)
+ORBIS_CPPFLAGS=(
+    -D__ORBIS__ -DBGM4_PS4=1
     -isysroot "${OO_PS4_TOOLCHAIN}"
     -isystem "${ORBIS_OVERLAY_DIR}"
     -isystem "${OO_PS4_TOOLCHAIN}/include"
 )
+ORBIS_CFLAGS=("${ORBIS_CCFLAGS[@]}" "${ORBIS_CPPFLAGS[@]}")
 # Safe to include -pie/-nostdlib/crt1.o because --disable-shared is enforced below.
 ORBIS_LDFLAGS=(
     -target x86_64-pc-freebsd12-elf
@@ -65,6 +69,10 @@ ORBIS_LDFLAGS=(
     -pie -nostdlib
     "${OO_PS4_TOOLCHAIN}/lib/crt1.o"
 )
+printf -v ORBIS_CCFLAGS_STR '%q ' "${ORBIS_CCFLAGS[@]}"
+ORBIS_CCFLAGS_STR="${ORBIS_CCFLAGS_STR% }"
+printf -v ORBIS_CPPFLAGS_STR '%q ' "${ORBIS_CPPFLAGS[@]}"
+ORBIS_CPPFLAGS_STR="${ORBIS_CPPFLAGS_STR% }"
 printf -v ORBIS_CFLAGS_STR '%q ' "${ORBIS_CFLAGS[@]}"
 ORBIS_CFLAGS_STR="${ORBIS_CFLAGS_STR% }"
 printf -v ORBIS_LDFLAGS_STR '%q ' "${ORBIS_LDFLAGS[@]}"
@@ -133,7 +141,7 @@ fi
 
 pushd "${BUILD_DIR}" >/dev/null
 "${EFFECTIVE_SRC_DIR}/configure" \
-    --host=x86_64-pc-freebsd12-elf \
+    --host=x86_64-pc-freebsd12 \
     --prefix="${INSTALL_DIR}" \
     --enable-static \
     --disable-shared \
@@ -172,6 +180,7 @@ pushd "${BUILD_DIR}" >/dev/null
     --disable-locale \
     --without-x \
     CC="${CC}" \
+    CPP="${CC} -target x86_64-pc-freebsd12-elf -E" \
     LD="${LD_PATH}" \
     AR="${AR}" \
     RANLIB="${RANLIB}" \
@@ -180,7 +189,8 @@ pushd "${BUILD_DIR}" >/dev/null
     OBJDUMP="${OBJDUMP}" \
     PKG_CONFIG="${PKG_CONFIG}" \
     PKG_CONFIG_LIBDIR="${PKG_CONFIG_LIBDIR}" \
-    CFLAGS="${ORBIS_CFLAGS_STR}" \
+    CPPFLAGS="${ORBIS_CPPFLAGS_STR}" \
+    CFLAGS="${ORBIS_CCFLAGS_STR}" \
     LDFLAGS="${ORBIS_LDFLAGS_STR}" \
     LIBS="${SDL_LIBS}"
 

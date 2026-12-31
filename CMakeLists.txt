@@ -195,6 +195,13 @@ else()
     set(BGM4_PS4_SDL2_LIBDIRS
         "${CMAKE_SOURCE_DIR}/third_party/sdl2/install/lib"
     )
+    set(BGM4_PS4_MBEDTLS_EXTRA_LIBS "")
+    if(EXISTS "${CMAKE_SOURCE_DIR}/third_party/curl_mbedtls/install/lib/libeverest.a")
+        list(APPEND BGM4_PS4_MBEDTLS_EXTRA_LIBS "${CMAKE_SOURCE_DIR}/third_party/curl_mbedtls/install/lib/libeverest.a")
+    endif()
+    if(EXISTS "${CMAKE_SOURCE_DIR}/third_party/curl_mbedtls/install/lib/libp256m.a")
+        list(APPEND BGM4_PS4_MBEDTLS_EXTRA_LIBS "${CMAKE_SOURCE_DIR}/third_party/curl_mbedtls/install/lib/libp256m.a")
+    endif()
     set(BGM4_PS4_RUNTIME_LIBS "")
     if(EXISTS "${OO_PS4_TOOLCHAIN}/lib/libm.a" OR EXISTS "${OO_PS4_TOOLCHAIN}/lib/libm.so")
         list(APPEND BGM4_PS4_RUNTIME_LIBS m)
@@ -223,6 +230,7 @@ else()
         "${CMAKE_SOURCE_DIR}/third_party/curl_mbedtls/install/lib/libmbedtls.a"
         "${CMAKE_SOURCE_DIR}/third_party/curl_mbedtls/install/lib/libmbedx509.a"
         "${CMAKE_SOURCE_DIR}/third_party/curl_mbedtls/install/lib/libmbedcrypto.a"
+        ${BGM4_PS4_MBEDTLS_EXTRA_LIBS}
         SceAudioOut
         SceSystemService
         SceSysmodule
@@ -253,6 +261,7 @@ else()
         "${CMAKE_SOURCE_DIR}/third_party/curl_mbedtls/install/lib/libmbedtls.a"
         "${CMAKE_SOURCE_DIR}/third_party/curl_mbedtls/install/lib/libmbedx509.a"
         "${CMAKE_SOURCE_DIR}/third_party/curl_mbedtls/install/lib/libmbedcrypto.a"
+        ${BGM4_PS4_MBEDTLS_EXTRA_LIBS}
         ScePad
         SceUserService
         SceVideoOut
