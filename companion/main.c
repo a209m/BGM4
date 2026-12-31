@@ -20,6 +20,7 @@
 #endif
 
 #ifdef __ORBIS__
+#include <orbis/Sysmodule.h>
 /* Verified against shadPS4 SystemService ABI; OpenOrbis SystemService.h declares untyped void fn(). */
 typedef struct {
     int32_t event_type;
@@ -140,6 +141,16 @@ static void init_cjson_hooks_once(void) {
 
 bgm4_daemon_ctx_t *bgm4_daemon_create(const bgm4_daemon_opts_t *opts) {
     (void)bgm4_stdio_lock_init();
+#ifdef __ORBIS__
+    if (sceSysmoduleIsLoaded(ORBIS_SYSMODULE_RANDOM) != 0) {
+        int rnd_rc = sceSysmoduleLoadModule(ORBIS_SYSMODULE_RANDOM);
+        if (rnd_rc != 0) {
+            bgm4_log(BGM4_LOG_WARN,
+                     "sceSysmoduleLoadModule(ORBIS_SYSMODULE_RANDOM) failed: 0x%08X",
+                     (unsigned int)rnd_rc);
+        }
+    }
+#endif
     pthread_once(&g_cjson_hooks_once, init_cjson_hooks_once);
     int heap_rc = bgm4_flex_heap_init(BGM4_COMPANION_HEAP_BUDGET);
     if (heap_rc != 0) {

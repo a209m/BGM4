@@ -17,6 +17,7 @@
 
 #ifdef __ORBIS__
 #include <orbis/Pad.h>
+#include <orbis/Sysmodule.h>
 #include <orbis/UserService.h>
 #endif
 
@@ -233,6 +234,16 @@ int main(int argc, char **argv) {
     (void)argv;
 
     bgm4_stdio_lock_init();
+#ifdef __ORBIS__
+    if (sceSysmoduleIsLoaded(ORBIS_SYSMODULE_RANDOM) != 0) {
+        int rnd_rc = sceSysmoduleLoadModule(ORBIS_SYSMODULE_RANDOM);
+        if (rnd_rc != 0) {
+            bgm4_log(BGM4_LOG_WARN,
+                     "sceSysmoduleLoadModule(ORBIS_SYSMODULE_RANDOM) failed: 0x%08X",
+                     static_cast<unsigned int>(rnd_rc));
+        }
+    }
+#endif
     bgm4_ensure_dirs();
     offline_dl_sweep_stale_parts(BGM4_CACHE_DIR);
 

@@ -44,7 +44,7 @@ set(CMAKE_STRIP "${BGM4_STRIP}" CACHE FILEPATH "" FORCE)
 get_filename_component(BGM4_ORBIS_OVERLAY_DIR "${CMAKE_CURRENT_LIST_DIR}/../common/orbis_overlay" ABSOLUTE)
 
 set(BGM4_ORBIS_COMMON_FLAGS
-    "-target x86_64-pc-freebsd12-elf -march=btver2 -fPIC -fno-plt -ffunction-sections -fdata-sections -funwind-tables -D__ORBIS__ -DBGM4_PS4=1 -isysroot \"${OO_PS4_TOOLCHAIN}\"")
+    "-target x86_64-pc-freebsd12-elf -march=btver2 -fPIC -ffunction-sections -fdata-sections -funwind-tables -D__ORBIS__ -DBGM4_PS4=1 -isysroot \"${OO_PS4_TOOLCHAIN}\"")
 
 set(CMAKE_C_FLAGS_INIT "${BGM4_ORBIS_COMMON_FLAGS} -isystem \"${BGM4_ORBIS_OVERLAY_DIR}\" -isystem \"${OO_PS4_TOOLCHAIN}/include\"")
 set(CMAKE_CXX_FLAGS_INIT "${BGM4_ORBIS_COMMON_FLAGS} -stdlib=libc++ -fno-exceptions -fno-rtti -isystem \"${OO_PS4_TOOLCHAIN}/include/c++/v1\" -isystem \"${BGM4_ORBIS_OVERLAY_DIR}\" -isystem \"${OO_PS4_TOOLCHAIN}/include\"")

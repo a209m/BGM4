@@ -49,7 +49,7 @@ LD_PATH="${LD}"
 ORBIS_CCFLAGS=(
     -target x86_64-pc-freebsd12-elf
     -march=btver2
-    -fPIC -fno-plt -ffunction-sections -fdata-sections -funwind-tables
+    -fPIC -ffunction-sections -fdata-sections -funwind-tables
     -O2
 )
 ORBIS_CPPFLAGS=(
