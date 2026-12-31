@@ -145,7 +145,8 @@ int bgm4_thread_spawn(pthread_t *thread, size_t stack_bytes, const char *name,
     (void)name;
 #ifdef __ORBIS__
     /* [⚠️ UNVERIFIED] Confirm scePthreadAttrSetstacksize ABI on target OpenOrbis headers. */
-    OrbisPthreadAttr attr = NULL;
+    OrbisPthreadAttr attr;
+    memset(&attr, 0, sizeof(attr));
     int rc = scePthreadAttrInit(&attr);
     if (rc != 0) return normalize_neg_err(rc);
     rc = scePthreadAttrSetstacksize(&attr, stack_bytes);

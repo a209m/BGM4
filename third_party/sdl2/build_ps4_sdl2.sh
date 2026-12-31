@@ -109,7 +109,12 @@ PY
 
 USE_ORBIS_OVERLAY=0
 EXTRA_SDL_FLAGS=()
-SDL_LIBS="-lc -lkernel"
+SDL_RT_LIBS="-lc"
+if [[ -f "${OO_PS4_TOOLCHAIN}/lib/libpthread.a" || -f "${OO_PS4_TOOLCHAIN}/lib/libpthread.so" ]]; then
+    SDL_RT_LIBS+=" -lpthread"
+fi
+SDL_RT_LIBS+=" -lkernel"
+SDL_LIBS="${SDL_RT_LIBS}"
 if [[ -n "${SDL2_VIDEO_BACKEND_FLAG:-}" ]]; then
     VIDEO_BACKEND_FLAG="${SDL2_VIDEO_BACKEND_FLAG}"
 elif grep -q -- "--enable-video-orbis" "${SDL2_SRC_DIR}/configure"; then
@@ -120,7 +125,7 @@ elif [[ -f "${SCRIPT_DIR}/orbis_video/SDL_nullvideo.c" ]]; then
     VIDEO_BACKEND_FLAG="--enable-video-dummy"
     USE_ORBIS_OVERLAY=1
     EXTRA_SDL_FLAGS+=(--disable-video-offscreen --disable-loadso --disable-cpuinfo --disable-libiconv)
-    SDL_LIBS="-lSceVideoOut -lSceSystemService -lc -lkernel"
+    SDL_LIBS="-lSceVideoOut -lSceSystemService ${SDL_RT_LIBS}"
 else
     echo "ERROR: ${SDL2_SRC_DIR}/configure does not expose --enable-video-orbis or --enable-video-ps4." >&2
     echo "Use an OpenOrbis SDL2 fork exposing Orbis VideoOut (--enable-video-orbis / --enable-video-ps4), or set SDL2_VIDEO_BACKEND_FLAG explicitly." >&2
@@ -157,8 +162,9 @@ pushd "${BUILD_DIR}" >/dev/null
     --disable-video-directfb \
     --disable-dbus \
     --disable-ibus \
-    --disable-udev \
+    --disable-ime \
     --disable-libudev \
+    --disable-misc \
     --disable-audio \
     --disable-pulseaudio \
     --disable-alsa \
@@ -192,14 +198,23 @@ pushd "${BUILD_DIR}" >/dev/null
     CPPFLAGS="${ORBIS_CPPFLAGS_STR}" \
     CFLAGS="${ORBIS_CCFLAGS_STR}" \
     LDFLAGS="${ORBIS_LDFLAGS_STR}" \
-    LIBS="${SDL_LIBS}"
+    LIBS="${SDL_LIBS}" \
+    ac_cv_header_linux_version_h=no \
+    ac_cv_header_sys_inotify_h=no
+
+# OpenOrbis libkernel exports pthread_set_name_np without declaring it in headers.
+if [[ -f include/SDL_config.h ]]; then
+    sed -i -E 's/^#define[[:space:]]+HAVE_PTHREAD_SET_NAME_NP[[:space:]]+1$/\/* #undef HAVE_PTHREAD_SET_NAME_NP *\//' include/SDL_config.h
+fi
 
 make -j"${JOBS}"
 make install
 popd >/dev/null
 
+test -f "${INSTALL_DIR}/lib/libSDL2.a"
 grep -q "SDL_RenderGeometry" "${INSTALL_DIR}/include/SDL2/SDL_render.h"
 if [[ "${USE_ORBIS_OVERLAY}" -eq 1 ]]; then
+    grep -Eq '[[:space:]][Tt][[:space:]]+SDL_DUMMY_CreateWindowFramebuffer$' <<< "$("${NM}" --defined-only "${INSTALL_DIR}/lib/libSDL2.a")"
     grep -q "sceVideoOutSubmitFlip" <<< "$("${NM}" -u "${INSTALL_DIR}/lib/libSDL2.a")"
 fi
 

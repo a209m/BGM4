@@ -378,7 +378,7 @@ static int bgm_open_locked(bgm4_music_core_t *mc) {
     if (rc != 0 && rc != (int)0x80260004U) {
         bgm4_log(BGM4_LOG_WARN, "sceAudioOutInit returned 0x%x", (unsigned)rc);
     }
-    int h = sceAudioOutOpen(0xFF, ORBIS_AUDIO_OUT_PORT_TYPE_BGM, 0,
+    int h = sceAudioOutOpen(0xFF, (enum OrbisAudioOutPort)ORBIS_AUDIO_OUT_PORT_TYPE_BGM, 0,
                             BGM4_AUDIO_GRAIN_FRAMES, BGM4_AUDIO_SAMPLE_RATE,
                             ORBIS_AUDIO_OUT_PARAM_FORMAT_S16_STEREO);
     if (h < 0) {
@@ -480,7 +480,7 @@ bgm4_music_core_t *music_core_create(void) {
 #ifdef __ORBIS__
     mc->audio_out_handle = -1;
     mc->module_handle = -1;
-    int s_rc = sceSysmoduleLoadModuleInternal(BGM4_SYSMODULE_CUSTOM_MUSIC_CORE);
+    int s_rc = (int)sceSysmoduleLoadModuleInternal((enum OrbisSysModuleInternal)BGM4_SYSMODULE_CUSTOM_MUSIC_CORE);
     if (s_rc == 0) {
         mc->sysmodule_loaded = 1;
         mc->module_handle = find_loaded_module("libSceCustomMusicCore");
@@ -492,8 +492,8 @@ bgm4_music_core_t *music_core_create(void) {
         bgm4_log(BGM4_LOG_WARN,
                  "CustomMusicCore sysmodule load failed: 0x%x; trying SPRX fallback",
                  (unsigned)s_rc);
-        int mod = sceKernelLoadStartModule("/system/common/lib/libSceCustomMusicCore.sprx",
-                                           0, NULL, 0, NULL, NULL);
+        int mod = (int)sceKernelLoadStartModule("/system/common/lib/libSceCustomMusicCore.sprx",
+                                                0, NULL, 0, NULL, NULL);
         if (mod >= 0) {
             mc->module_handle = mod;
             mc->sprx_loaded_by_us = 1;
@@ -585,9 +585,9 @@ void music_core_destroy(bgm4_music_core_t *mc) {
 #endif
 
     if (sprx_loaded && mod_handle >= 0) {
-        (void)sceKernelStopUnloadModule(mod_handle, 0, NULL, 0, NULL, NULL);
+        (void)sceKernelStopUnloadModule((OrbisKernelModule)mod_handle, 0, NULL, 0, NULL, NULL);
     } else if (sysmod_loaded) {
-        (void)sceSysmoduleUnloadModuleInternal(BGM4_SYSMODULE_CUSTOM_MUSIC_CORE);
+        (void)sceSysmoduleUnloadModuleInternal((enum OrbisSysModuleInternal)BGM4_SYSMODULE_CUSTOM_MUSIC_CORE);
     }
 #endif
     if (mc->wake_pipe[0] >= 0) {

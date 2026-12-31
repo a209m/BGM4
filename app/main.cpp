@@ -89,7 +89,7 @@ static void pad_try_open(PadState *ps, uint64_t now_ms) {
     ps->last_open_try_ms = now_ms;
     if (!ps->initialized) {
         int pad_rc = scePadInit();
-        if (pad_rc == 0 || pad_rc == ORBIS_PAD_ERROR_ALREADY_INITIALIZED) {
+        if (pad_rc == 0 || static_cast<uint32_t>(pad_rc) == static_cast<uint32_t>(ORBIS_PAD_ERROR_ALREADY_INITIALIZED)) {
             ps->initialized = 1;
         } else {
             return;
@@ -310,7 +310,7 @@ int main(int argc, char **argv) {
     int us_rc = sceUserServiceInitialize(nullptr);
     if (us_rc == 0) {
         user_service_inited = 1;
-    } else if (us_rc != ORBIS_USER_SERVICE_ERROR_ALREADY_INITIALIZED) {
+    } else if (static_cast<uint32_t>(us_rc) != static_cast<uint32_t>(ORBIS_USER_SERVICE_ERROR_ALREADY_INITIALIZED)) {
         bgm4_log(BGM4_LOG_WARN, "sceUserServiceInitialize failed: 0x%08X",
                  static_cast<unsigned int>(us_rc));
     }
