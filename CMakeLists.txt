@@ -203,13 +203,17 @@ else()
         list(APPEND BGM4_PS4_MBEDTLS_EXTRA_LIBS "${CMAKE_SOURCE_DIR}/third_party/curl_mbedtls/install/lib/libp256m.a")
     endif()
     set(BGM4_PS4_RUNTIME_LIBS "")
+    if(EXISTS "${OO_PS4_TOOLCHAIN}/lib/libSceNet.a" OR EXISTS "${OO_PS4_TOOLCHAIN}/lib/libSceNet.so")
+        list(APPEND BGM4_PS4_RUNTIME_LIBS SceNet)
+    endif()
     if(EXISTS "${OO_PS4_TOOLCHAIN}/lib/libm.a" OR EXISTS "${OO_PS4_TOOLCHAIN}/lib/libm.so")
         list(APPEND BGM4_PS4_RUNTIME_LIBS m)
     endif()
+    list(APPEND BGM4_PS4_RUNTIME_LIBS c)
     if(EXISTS "${OO_PS4_TOOLCHAIN}/lib/libpthread.a" OR EXISTS "${OO_PS4_TOOLCHAIN}/lib/libpthread.so")
         list(APPEND BGM4_PS4_RUNTIME_LIBS pthread)
     endif()
-    list(APPEND BGM4_PS4_RUNTIME_LIBS c kernel)
+    list(APPEND BGM4_PS4_RUNTIME_LIBS kernel)
 
     # eboot2: pure C11 companion daemon. Zero SDL2, zero ImGui, zero VideoOut (0 MB VRAM).
     add_executable(eboot2

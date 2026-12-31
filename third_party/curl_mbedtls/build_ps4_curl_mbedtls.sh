@@ -207,10 +207,15 @@ EOF
 rm -rf "${CURL_BUILD_DIR}"
 mkdir -p "${CURL_BUILD_DIR}"
 
-CURL_LIBS="-lSceRandom -lc -lkernel"
-if [[ -f "${OO_PS4_TOOLCHAIN}/lib/libpthread.a" || -f "${OO_PS4_TOOLCHAIN}/lib/libpthread.so" ]]; then
-    CURL_LIBS="-lSceRandom -lpthread -lc -lkernel"
+CURL_LIBS="-lSceRandom"
+if [[ -f "${OO_PS4_TOOLCHAIN}/lib/libSceNet.a" || -f "${OO_PS4_TOOLCHAIN}/lib/libSceNet.so" ]]; then
+    CURL_LIBS+=" -lSceNet"
 fi
+CURL_LIBS+=" -lc"
+if [[ -f "${OO_PS4_TOOLCHAIN}/lib/libpthread.a" || -f "${OO_PS4_TOOLCHAIN}/lib/libpthread.so" ]]; then
+    CURL_LIBS+=" -lpthread"
+fi
+CURL_LIBS+=" -lkernel"
 
 pushd "${CURL_BUILD_DIR}" >/dev/null
 "${CURL_SRC_DIR}/configure" \
@@ -263,7 +268,19 @@ pushd "${CURL_BUILD_DIR}" >/dev/null
     CPPFLAGS="${ORBIS_CPPFLAGS_STR} -I${INSTALL_DIR}/include -DMBEDTLS_USER_CONFIG_FILE=\\\"bgm4_mbedtls_user_config.h\\\"" \
     CFLAGS="${ORBIS_CCFLAGS_STR}" \
     LDFLAGS="${ORBIS_LDFLAGS_STR} -L${INSTALL_DIR}/lib" \
-    LIBS="${CURL_LIBS}"
+    LIBS="${CURL_LIBS}" \
+    ac_cv_header_sys_eventfd_h=no \
+    ac_cv_func_eventfd=no \
+    ac_cv_func_accept4=no \
+    ac_cv_func_pipe2=no \
+    ac_cv_func_sendmmsg=no
+
+echo "--- Resolver configure check ---"
+grep -E 'HAVE_(GETADDRINFO|GETHOSTBYNAME)' lib/curl_config.h || true
+if ! grep -q '#define HAVE_GETADDRINFO 1' lib/curl_config.h; then
+    echo "WARNING: HAVE_GETADDRINFO not defined; dumping getaddrinfo lines from config.log" >&2
+    grep -n -C 5 'getaddrinfo' config.log || true
+fi
 
 make -C lib -j"${JOBS}"
 make -C lib install
