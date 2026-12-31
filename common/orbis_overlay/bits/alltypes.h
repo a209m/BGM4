@@ -20,4 +20,8 @@ typedef struct { unsigned long __orbis_attr; } pthread_rwlockattr_t;
 typedef struct { unsigned long __orbis_attr; } pthread_barrierattr_t;
 #define __DEFINED_pthread_barrierattr_t
 #endif
+#if defined(__NEED_pthread_once_t) && !defined(__DEFINED_pthread_once_t)
+typedef struct { int __orbis_state; void *__orbis_mutex; } pthread_once_t;
+#define __DEFINED_pthread_once_t
+#endif
 #include_next <bits/alltypes.h>

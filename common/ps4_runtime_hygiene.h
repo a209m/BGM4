@@ -10,6 +10,7 @@ extern "C" {
 #endif
 
 #define BGM4_ORBIS_PTHREAD_ATTR_SIZE 8U
+#define BGM4_ORBIS_PTHREAD_ONCE_SIZE 16U
 #define BGM4_DEFAULT_THREAD_STACK    (128U * 1024U)
 #define BGM4_MIN_THREAD_STACK        (64U * 1024U)
 #define BGM4_COMPANION_HEAP_BUDGET   (10U * 1024U * 1024U)
@@ -35,6 +36,8 @@ BGM4_STATIC_ASSERT(sizeof(pthread_condattr_t) == BGM4_ORBIS_PTHREAD_ATTR_SIZE,
                    "Orbis pthread_condattr_t must be 8 bytes");
 BGM4_STATIC_ASSERT(sizeof(pthread_rwlockattr_t) == BGM4_ORBIS_PTHREAD_ATTR_SIZE,
                    "Orbis pthread_rwlockattr_t must be 8 bytes");
+BGM4_STATIC_ASSERT(sizeof(pthread_once_t) == BGM4_ORBIS_PTHREAD_ONCE_SIZE,
+                   "Orbis pthread_once_t must be 16 bytes");
 #ifdef _PTHREAD_BARRIERATTR_T_DECLARED
 typedef pthread_barrierattr_t bgm4_pthread_barrierattr_t;
 BGM4_STATIC_ASSERT(sizeof(pthread_barrierattr_t) == BGM4_ORBIS_PTHREAD_ATTR_SIZE,

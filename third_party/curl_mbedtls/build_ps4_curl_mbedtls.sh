@@ -87,6 +87,8 @@ _Static_assert(sizeof(pthread_attr_t) == 8, "Orbis pthread_attr_t must be 8 byte
 _Static_assert(sizeof(pthread_mutexattr_t) == 8, "Orbis pthread_mutexattr_t must be 8 bytes");
 _Static_assert(sizeof(pthread_condattr_t) == 8, "Orbis pthread_condattr_t must be 8 bytes");
 _Static_assert(sizeof(pthread_rwlockattr_t) == 8, "Orbis pthread_rwlockattr_t must be 8 bytes");
+_Static_assert(sizeof(pthread_once_t) == 16, "Orbis pthread_once_t must be 16 bytes");
+pthread_once_t _bgm4_once_chk = PTHREAD_ONCE_INIT;
 EOF
 
 if [[ ! -f "${MBEDTLS_SRC_DIR}/CMakeLists.txt" ]]; then

@@ -132,6 +132,58 @@ fi
 "${CREATE_FSELF}" -in="${EBOOT2_ELF}" -out="${WORK_DIR}/eboot2.oelf" \
     --eboot "${STAGE_DIR}/eboot2.bin" --paid 0x3800000000000011 "${FSELF_EXTRA_ARGS[@]+"${FSELF_EXTRA_ARGS[@]}"}"
 
+# Guard against linker-induced +0x4000 entry shifts and duplicate PT_INTERP headers.
+python3 - "${WORK_DIR}/eboot.oelf" "${WORK_DIR}/eboot2.oelf" <<'PY'
+import struct
+import sys
+
+PT_LOAD = 1
+PT_INTERP = 3
+PF_X = 1
+
+for path in sys.argv[1:]:
+    with open(path, "rb") as fp:
+        eh = fp.read(64)
+        if len(eh) < 64 or eh[:4] != b"\x7fELF" or eh[4] != 2 or eh[5] != 1:
+            raise SystemExit(f"ERROR: {path} is not a valid ELF64 LE file")
+        e_entry, e_phoff = struct.unpack_from("<QQ", eh, 24)
+        e_phentsize, e_phnum = struct.unpack_from("<HH", eh, 54)
+        if e_phentsize < 56 or e_phnum == 0:
+            raise SystemExit(f"ERROR: {path} has invalid program header table")
+        fp.seek(e_phoff)
+        ph_data = fp.read(e_phentsize * e_phnum)
+        if len(ph_data) < e_phentsize * e_phnum:
+            raise SystemExit(f"ERROR: {path} truncated program headers")
+
+    interps = 0
+    exec_loads = []
+    for i in range(e_phnum):
+        p_type, p_flags, p_offset, p_vaddr, _p_paddr, p_filesz, _p_memsz, _p_align = (
+            struct.unpack_from("<IIQQQQQQ", ph_data, i * e_phentsize)
+        )
+        if p_type == PT_INTERP:
+            interps += 1
+        elif p_type == PT_LOAD and (p_flags & PF_X) != 0:
+            exec_loads.append((p_vaddr, p_filesz))
+
+    if interps != 1:
+        raise SystemExit(f"ERROR: {path} expected exactly 1 PT_INTERP, found {interps}")
+    if not exec_loads:
+        raise SystemExit(f"ERROR: {path} has no executable PT_LOAD segment")
+    vaddr0, filesz0 = exec_loads[0]
+    if vaddr0 != 0:
+        raise SystemExit(
+            f"ERROR: {path} executable PT_LOAD starts at 0x{vaddr0:x}, expected 0x0 "
+            "(missing -Wl,--no-dynamic-linker?)"
+        )
+    if not (0 < e_entry < filesz0):
+        raise SystemExit(
+            f"ERROR: {path} entry point 0x{e_entry:x} outside executable PT_LOAD "
+            f"[0x0, 0x{filesz0:x})"
+        )
+    print(f"OELF_OK {path}: entry=0x{e_entry:x} exec_vaddr=0x{vaddr0:x} interps={interps}")
+PY
+
 # Generate sce_sys/param.sfo deterministically from pkg/param.sfo.json.
 python3 - "${SFO_JSON}" "${STAGE_DIR}/sce_sys/param.sfo" <<'PY'
 import json

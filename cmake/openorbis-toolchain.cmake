@@ -61,7 +61,7 @@ endif()
 set(BGM4_ORBIS_SHARED_LINK_FLAGS
     "-target x86_64-pc-freebsd12-elf --ld-path=\"${BGM4_LLD}\" -L\"${OO_PS4_TOOLCHAIN}/lib\" -Wl,-z,max-page-size=0x4000 -Wl,-z,common-page-size=0x4000 -Wl,--no-undefined -Wl,--eh-frame-hdr -Wl,--gc-sections -T\"${OO_PS4_TOOLCHAIN}/link.x\"")
 set(BGM4_ORBIS_LINK_FLAGS
-    "${BGM4_ORBIS_SHARED_LINK_FLAGS} -pie -nostdlib \"${OO_PS4_TOOLCHAIN}/lib/crt1.o\"")
+    "${BGM4_ORBIS_SHARED_LINK_FLAGS} -Wl,--no-dynamic-linker -pie -nostdlib \"${OO_PS4_TOOLCHAIN}/lib/crt1.o\"")
 
 set(CMAKE_EXE_LINKER_FLAGS_INIT "${BGM4_ORBIS_LINK_FLAGS}")
 set(CMAKE_SHARED_LINKER_FLAGS_INIT "${BGM4_ORBIS_SHARED_LINK_FLAGS}")
