@@ -772,7 +772,7 @@ int offline_dl_download_one_sync(bgm4_offline_dl_t *dl, const bgm4_track_t *trac
         ct_info && ct_info[0] != '\0') {
         ct_bad = is_bad_content_type(ct_info);
     }
-#ifdef CURLINFO_CONTENT_LENGTH_DOWNLOAD_T
+#if defined(CURLINFO_CONTENT_LENGTH_DOWNLOAD_T) || (defined(LIBCURL_VERSION_NUM) && LIBCURL_VERSION_NUM >= 0x073700)
     curl_off_t expected_len = -1;
     CURLcode cl_rc = curl_easy_getinfo(curl, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &expected_len);
 #endif
@@ -799,7 +799,7 @@ int offline_dl_download_one_sync(bgm4_offline_dl_t *dl, const bgm4_track_t *trac
         record_dl_failure(dl, BGM4_DL_ERROR, "empty response body");
         return -EPROTO;
     }
-#ifdef CURLINFO_CONTENT_LENGTH_DOWNLOAD_T
+#if defined(CURLINFO_CONTENT_LENGTH_DOWNLOAD_T) || (defined(LIBCURL_VERSION_NUM) && LIBCURL_VERSION_NUM >= 0x073700)
     if (cl_rc == CURLE_OK && expected_len > 0 &&
         xctx.bytes_written != (uint64_t)expected_len) {
         close(fd);

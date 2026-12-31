@@ -547,7 +547,7 @@ static int ensure_cacert_file(const char *ca_path) {
 #endif
 
 static int configure_common_curl_opts(CURL *eh, const struct curl_blob *ca_blob,
-                                      const char *url, char errbuf[CURL_ERROR_SIZE]) {
+                                      const char *url, char *errbuf) {
     if (errbuf) {
         errbuf[0] = '\0';
         BGM4_SETOPT_RET(eh, CURLOPT_ERRORBUFFER, errbuf, errbuf);
@@ -1611,7 +1611,7 @@ static void drain_multi_messages(bgm4_net_loader_t *nl) {
         uint64_t skipped_now = (skip_initial >= skip_rem) ? (skip_initial - skip_rem) : 0ULL;
         uint64_t prev_pushed = nl->active_stream_pushed;
         uint64_t http_body_bytes = skipped_now + bytes_received;
-#ifdef CURLINFO_CONTENT_LENGTH_DOWNLOAD_T
+#if defined(CURLINFO_CONTENT_LENGTH_DOWNLOAD_T) || (defined(LIBCURL_VERSION_NUM) && LIBCURL_VERSION_NUM >= 0x073700)
         curl_off_t expected_len = -1;
         CURLcode cl_rc = curl_easy_getinfo(msg->easy_handle,
                                            CURLINFO_CONTENT_LENGTH_DOWNLOAD_T,

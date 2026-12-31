@@ -29,6 +29,10 @@
 #define MSG_NOSIGNAL 0
 #endif
 
+#ifndef ENODATA
+#define ENODATA ENOENT
+#endif
+
 #define CLI_CMD_RING_CAP   16U
 #define CLI_CMD_MAX_RETRIES 3U
 #define CLI_IO_TIMEOUT_MS  5000

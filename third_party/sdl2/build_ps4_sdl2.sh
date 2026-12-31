@@ -200,7 +200,11 @@ pushd "${BUILD_DIR}" >/dev/null
     LDFLAGS="${ORBIS_LDFLAGS_STR}" \
     LIBS="${SDL_LIBS}" \
     ac_cv_header_linux_version_h=no \
-    ac_cv_header_sys_inotify_h=no
+    ac_cv_header_sys_inotify_h=no \
+    ac_cv_func_sysctlbyname=no \
+    ac_cv_func_getauxval=no \
+    ac_cv_func_memfd_create=no \
+    ac_cv_func_posix_fallocate=no
 
 # OpenOrbis libkernel exports pthread_set_name_np without declaring it in headers.
 if [[ -f include/SDL_config.h ]]; then
