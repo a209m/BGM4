@@ -12,7 +12,9 @@
 #include <unistd.h>
 
 #ifdef __ORBIS__
-#include <orbis/Random.h>
+/* OpenOrbis v0.5.4 <orbis/Random.h> declares untyped void sceRandomGetRandomNumber(). */
+#include <stddef.h>
+extern int32_t sceRandomGetRandomNumber(void *buf, size_t size);
 #endif
 #if defined(__linux__) && !defined(__ORBIS__)
 #include <sys/random.h>

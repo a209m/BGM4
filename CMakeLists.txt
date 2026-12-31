@@ -210,16 +210,17 @@ else()
     target_include_directories(eboot2 SYSTEM PRIVATE ${BGM4_THIRD_PARTY_SYSTEM_INCLUDE})
     target_link_directories(eboot2 PRIVATE ${BGM4_PS4_LIBDIRS})
     target_link_libraries(eboot2 PRIVATE
+        # Link prebuilt static archives by absolute path ahead of PS4 stubs.
+        "${CMAKE_SOURCE_DIR}/third_party/curl_mbedtls/install/lib/libcurl.a"
+        "${CMAKE_SOURCE_DIR}/third_party/curl_mbedtls/install/lib/libmbedtls.a"
+        "${CMAKE_SOURCE_DIR}/third_party/curl_mbedtls/install/lib/libmbedx509.a"
+        "${CMAKE_SOURCE_DIR}/third_party/curl_mbedtls/install/lib/libmbedcrypto.a"
         SceAudioOut
         SceSystemService
         SceSysmodule
         SceRandom
         # SceCustomMusicCore loaded dynamically via sceKernelLoadStartModule/sceKernelDlsym
         # in companion/music_core_bridge.c (no hard link dependency on SDK stub archive).
-        curl
-        mbedtls
-        mbedx509
-        mbedcrypto
         m
         pthread
         c
@@ -241,16 +242,18 @@ else()
     target_include_directories(eboot SYSTEM PRIVATE ${BGM4_THIRD_PARTY_SYSTEM_INCLUDE})
     target_link_directories(eboot PRIVATE ${BGM4_PS4_LIBDIRS} ${BGM4_PS4_SDL2_LIBDIRS})
     target_link_libraries(eboot PRIVATE
-        SDL2
+        # Absolute archive paths prevent OpenOrbis bundled SDL2 (2.0.9) from shadowing 2.32.10.
+        "${CMAKE_SOURCE_DIR}/third_party/sdl2/install/lib/libSDL2.a"
+        "${CMAKE_SOURCE_DIR}/third_party/curl_mbedtls/install/lib/libcurl.a"
+        "${CMAKE_SOURCE_DIR}/third_party/curl_mbedtls/install/lib/libmbedtls.a"
+        "${CMAKE_SOURCE_DIR}/third_party/curl_mbedtls/install/lib/libmbedx509.a"
+        "${CMAKE_SOURCE_DIR}/third_party/curl_mbedtls/install/lib/libmbedcrypto.a"
         ScePad
         SceUserService
         SceVideoOut
+        SceSystemService
         SceSysmodule
         SceRandom
-        curl
-        mbedtls
-        mbedx509
-        mbedcrypto
         c++
         c++abi
         m

@@ -2,6 +2,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+ORBIS_OVERLAY_DIR="${REPO_ROOT}/common/orbis_overlay"
 SDL2_SRC_DIR="${SDL2_SRC_DIR:-${SCRIPT_DIR}/SDL2}"
 BUILD_DIR="${BUILD_DIR:-${SCRIPT_DIR}/build-ps4}"
 INSTALL_DIR="${INSTALL_DIR:-${SCRIPT_DIR}/install}"
@@ -32,18 +34,20 @@ PKG_CONFIG=false
 PKG_CONFIG_LIBDIR=""
 export LD NM STRIP OBJDUMP PKG_CONFIG PKG_CONFIG_LIBDIR
 
+LD_PATH="$(command -v "${LD}" 2>/dev/null || echo "${LD}")"
 ORBIS_CFLAGS=(
     -target x86_64-pc-freebsd12-elf
     -march=btver2
     -fPIC -fno-plt -ffunction-sections -fdata-sections -funwind-tables
     -D__ORBIS__ -DBGM4_PS4=1 -O2
     -isysroot "${OO_PS4_TOOLCHAIN}"
+    -isystem "${ORBIS_OVERLAY_DIR}"
     -isystem "${OO_PS4_TOOLCHAIN}/include"
 )
 # Safe to include -pie/-nostdlib/crt1.o because --disable-shared is enforced below.
 ORBIS_LDFLAGS=(
     -target x86_64-pc-freebsd12-elf
-    -fuse-ld=lld
+    "--ld-path=${LD_PATH}"
     "-L${OO_PS4_TOOLCHAIN}/lib"
     -Wl,-z,max-page-size=0x4000 -Wl,-z,common-page-size=0x4000
     "-T${OO_PS4_TOOLCHAIN}/link.x"
@@ -84,30 +88,47 @@ if (major, minor, patch) < (2, 0, 19):
 print(f"Detected SDL2 {major}.{minor}.{patch}")
 PY
 
+USE_ORBIS_OVERLAY=0
+EXTRA_SDL_FLAGS=()
+SDL_LIBS="-lc -lkernel"
 if [[ -n "${SDL2_VIDEO_BACKEND_FLAG:-}" ]]; then
     VIDEO_BACKEND_FLAG="${SDL2_VIDEO_BACKEND_FLAG}"
 elif grep -q -- "--enable-video-orbis" "${SDL2_SRC_DIR}/configure"; then
     VIDEO_BACKEND_FLAG="--enable-video-orbis"
 elif grep -q -- "--enable-video-ps4" "${SDL2_SRC_DIR}/configure"; then
     VIDEO_BACKEND_FLAG="--enable-video-ps4"
+elif [[ -f "${SCRIPT_DIR}/orbis_video/SDL_nullvideo.c" ]]; then
+    VIDEO_BACKEND_FLAG="--enable-video-dummy"
+    USE_ORBIS_OVERLAY=1
+    EXTRA_SDL_FLAGS+=(--disable-video-offscreen --disable-loadso --disable-cpuinfo --disable-libiconv)
+    SDL_LIBS="-lSceVideoOut -lSceSystemService -lc -lkernel"
 else
     echo "ERROR: ${SDL2_SRC_DIR}/configure does not expose --enable-video-orbis or --enable-video-ps4." >&2
     echo "Use an OpenOrbis SDL2 fork exposing Orbis VideoOut (--enable-video-orbis / --enable-video-ps4), or set SDL2_VIDEO_BACKEND_FLAG explicitly." >&2
     exit 1
 fi
-echo "Detected SDL2 PS4 video flag: ${VIDEO_BACKEND_FLAG}"
+echo "Detected SDL2 PS4 video flag: ${VIDEO_BACKEND_FLAG} (orbis_overlay=${USE_ORBIS_OVERLAY})"
 
 rm -rf "${BUILD_DIR}"
 mkdir -p "${BUILD_DIR}" "${INSTALL_DIR}"
 
+EFFECTIVE_SRC_DIR="${SDL2_SRC_DIR}"
+if [[ "${USE_ORBIS_OVERLAY}" -eq 1 ]]; then
+    EFFECTIVE_SRC_DIR="${BUILD_DIR}/src"
+    cp -a "${SDL2_SRC_DIR}" "${EFFECTIVE_SRC_DIR}"
+    cp -f "${SCRIPT_DIR}/orbis_video/"*.c "${SCRIPT_DIR}/orbis_video/"*.h \
+        "${EFFECTIVE_SRC_DIR}/src/video/dummy/"
+fi
+
 pushd "${BUILD_DIR}" >/dev/null
-"${SDL2_SRC_DIR}/configure" \
+"${EFFECTIVE_SRC_DIR}/configure" \
     --host=x86_64-pc-freebsd12-elf \
     --prefix="${INSTALL_DIR}" \
     --enable-static \
     --disable-shared \
     --enable-render \
     "${VIDEO_BACKEND_FLAG}" \
+    "${EXTRA_SDL_FLAGS[@]+"${EXTRA_SDL_FLAGS[@]}"}" \
     --disable-video-opengl \
     --disable-video-opengles \
     --disable-video-vulkan \
@@ -115,7 +136,6 @@ pushd "${BUILD_DIR}" >/dev/null
     --disable-video-wayland \
     --disable-video-kmsdrm \
     --disable-video-directfb \
-    --disable-video-dummy \
     --disable-dbus \
     --disable-ibus \
     --disable-udev \
@@ -141,7 +161,7 @@ pushd "${BUILD_DIR}" >/dev/null
     --disable-locale \
     --without-x \
     CC="${CC}" \
-    LD="${LD}" \
+    LD="${LD_PATH}" \
     AR="${AR}" \
     RANLIB="${RANLIB}" \
     NM="${NM}" \
@@ -151,10 +171,15 @@ pushd "${BUILD_DIR}" >/dev/null
     PKG_CONFIG_LIBDIR="${PKG_CONFIG_LIBDIR}" \
     CFLAGS="${ORBIS_CFLAGS_STR}" \
     LDFLAGS="${ORBIS_LDFLAGS_STR}" \
-    LIBS="-lc -lkernel"
+    LIBS="${SDL_LIBS}"
 
 make -j"${JOBS}"
 make install
 popd >/dev/null
+
+grep -q "SDL_RenderGeometry" "${INSTALL_DIR}/include/SDL2/SDL_render.h"
+if [[ "${USE_ORBIS_OVERLAY}" -eq 1 ]]; then
+    grep -q "sceVideoOutSubmitFlip" <<< "$("${NM}" -u "${INSTALL_DIR}/lib/libSDL2.a")"
+fi
 
 echo "Installed PS4 software-only SDL2 to ${INSTALL_DIR}"

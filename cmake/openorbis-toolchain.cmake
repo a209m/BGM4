@@ -25,13 +25,13 @@ set(CMAKE_SYSTEM_PROCESSOR x86_64)
 set(CMAKE_CROSSCOMPILING TRUE)
 set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
 
-find_program(BGM4_CLANG clang REQUIRED)
-find_program(BGM4_CLANGXX clang++ REQUIRED)
-find_program(BGM4_LLD ld.lld REQUIRED)
-find_program(BGM4_AR llvm-ar REQUIRED)
-find_program(BGM4_RANLIB llvm-ranlib REQUIRED)
-find_program(BGM4_NM llvm-nm REQUIRED)
-find_program(BGM4_STRIP llvm-strip REQUIRED)
+find_program(BGM4_CLANG NAMES clang clang-18 REQUIRED)
+find_program(BGM4_CLANGXX NAMES clang++ clang++-18 REQUIRED)
+find_program(BGM4_LLD NAMES ld.lld ld.lld-18 REQUIRED)
+find_program(BGM4_AR NAMES llvm-ar llvm-ar-18 REQUIRED)
+find_program(BGM4_RANLIB NAMES llvm-ranlib llvm-ranlib-18 REQUIRED)
+find_program(BGM4_NM NAMES llvm-nm llvm-nm-18 REQUIRED)
+find_program(BGM4_STRIP NAMES llvm-strip llvm-strip-18 REQUIRED)
 
 set(CMAKE_C_COMPILER "${BGM4_CLANG}")
 set(CMAKE_CXX_COMPILER "${BGM4_CLANGXX}")
@@ -41,11 +41,13 @@ set(CMAKE_RANLIB "${BGM4_RANLIB}")
 set(CMAKE_NM "${BGM4_NM}")
 set(CMAKE_STRIP "${BGM4_STRIP}")
 
+get_filename_component(BGM4_ORBIS_OVERLAY_DIR "${CMAKE_CURRENT_LIST_DIR}/../common/orbis_overlay" ABSOLUTE)
+
 set(BGM4_ORBIS_COMMON_FLAGS
     "-target x86_64-pc-freebsd12-elf -march=btver2 -fPIC -fno-plt -ffunction-sections -fdata-sections -funwind-tables -D__ORBIS__ -DBGM4_PS4=1 -isysroot \"${OO_PS4_TOOLCHAIN}\"")
 
-set(CMAKE_C_FLAGS_INIT "${BGM4_ORBIS_COMMON_FLAGS} -isystem \"${OO_PS4_TOOLCHAIN}/include\"")
-set(CMAKE_CXX_FLAGS_INIT "${BGM4_ORBIS_COMMON_FLAGS} -stdlib=libc++ -fno-exceptions -fno-rtti -isystem \"${OO_PS4_TOOLCHAIN}/include/c++/v1\" -isystem \"${OO_PS4_TOOLCHAIN}/include\"")
+set(CMAKE_C_FLAGS_INIT "${BGM4_ORBIS_COMMON_FLAGS} -isystem \"${BGM4_ORBIS_OVERLAY_DIR}\" -isystem \"${OO_PS4_TOOLCHAIN}/include\"")
+set(CMAKE_CXX_FLAGS_INIT "${BGM4_ORBIS_COMMON_FLAGS} -stdlib=libc++ -fno-exceptions -fno-rtti -isystem \"${OO_PS4_TOOLCHAIN}/include/c++/v1\" -isystem \"${BGM4_ORBIS_OVERLAY_DIR}\" -isystem \"${OO_PS4_TOOLCHAIN}/include\"")
 
 if(NOT EXISTS "${OO_PS4_TOOLCHAIN}/link.x")
     message(FATAL_ERROR
@@ -57,7 +59,7 @@ if(NOT EXISTS "${OO_PS4_TOOLCHAIN}/lib/crt1.o")
 endif()
 
 set(BGM4_ORBIS_SHARED_LINK_FLAGS
-    "-target x86_64-pc-freebsd12-elf -fuse-ld=lld -L\"${OO_PS4_TOOLCHAIN}/lib\" -Wl,-z,max-page-size=0x4000 -Wl,-z,common-page-size=0x4000 -Wl,--no-undefined -Wl,--eh-frame-hdr -Wl,--gc-sections -T\"${OO_PS4_TOOLCHAIN}/link.x\"")
+    "-target x86_64-pc-freebsd12-elf --ld-path=\"${BGM4_LLD}\" -L\"${OO_PS4_TOOLCHAIN}/lib\" -Wl,-z,max-page-size=0x4000 -Wl,-z,common-page-size=0x4000 -Wl,--no-undefined -Wl,--eh-frame-hdr -Wl,--gc-sections -T\"${OO_PS4_TOOLCHAIN}/link.x\"")
 set(BGM4_ORBIS_LINK_FLAGS
     "${BGM4_ORBIS_SHARED_LINK_FLAGS} -pie -nostdlib \"${OO_PS4_TOOLCHAIN}/lib/crt1.o\"")
 

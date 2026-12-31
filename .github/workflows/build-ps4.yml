@@ -1,0 +1,219 @@
+name: Build BGM4 (Host Tests + PS4 PKG)
+
+on:
+  push:
+    branches:
+      - master
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run ASan + UBSan + LSan host tests
+        run: make -f Makefile.host test
+
+      - name: Run TSan host tests
+        run: setarch x86_64 -R make -f Makefile.host tsan
+
+      - name: Syntax-check app/main.cpp and shell scripts
+        run: |
+          g++ -std=c++17 -fsyntax-only -Wall -Wextra -Werror \
+            -DBGM4_HOST_TEST -I. -isystem third_party \
+            -Ithird_party/imgui -Ithird_party/sdl2/host_shim \
+            -Ithird_party/curl_mbedtls/host_shim app/main.cpp
+          bash -n third_party/curl_mbedtls/build_ps4_curl_mbedtls.sh
+          bash -n third_party/sdl2/build_ps4_sdl2.sh
+          bash -n pkg/make_pkg.sh
+
+  ps4-pkg:
+    needs: host-tests
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      OO_VERSION: v0.5.4
+      OO_ROOT: /home/runner/.cache/openorbis-v0.5.4
+      LIBSSL11_DIR: /home/runner/.cache/libssl1.1
+      LIBSSL11_DEB: libssl1.1_1.1.1f-1ubuntu2.24_amd64.deb
+      LIBSSL11_SHA256: 7cf39d70a639017d1dd7c8d36daa2258063608688e449fddf40ffdd46f992a78
+      MBEDTLS_VERSION: "3.6.8"
+      CURL_VERSION: "8.24.0"
+      CURL_TAG: curl-8_24_0
+      SDL2_VERSION: "2.32.10"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install cross-build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-18 lld-18 llvm-18 cmake ninja-build \
+            autoconf automake libtool make python3 curl git \
+            bzip2 xz-utils ca-certificates dpkg
+          echo "/usr/lib/llvm-18/bin" >> "${GITHUB_PATH}"
+
+      - name: Verify LLVM 18 tools
+        run: |
+          clang --version
+          ld.lld --version
+          llvm-ar --version
+
+      - name: Cache Ubuntu 20.04 libssl1.1 (for PkgTool.Core)
+        id: cache-libssl11
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.LIBSSL11_DIR }}
+          key: ubuntu20.04-libssl1.1-${{ env.LIBSSL11_SHA256 }}
+
+      - name: Fetch, verify SHA-256, and extract libssl1.1 locally
+        if: steps.cache-libssl11.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "${LIBSSL11_DIR}"
+          DEB_PATH="${RUNNER_TEMP}/${LIBSSL11_DEB}"
+          if ! curl -fsSL --proto '=https' \
+            "https://security.ubuntu.com/ubuntu/pool/main/o/openssl/${LIBSSL11_DEB}" \
+            -o "${DEB_PATH}"; then
+            curl -fsSL --proto '=https' \
+              "https://archive.ubuntu.com/ubuntu/pool/main/o/openssl/${LIBSSL11_DEB}" \
+              -o "${DEB_PATH}"
+          fi
+          echo "${LIBSSL11_SHA256}  ${DEB_PATH}" | sha256sum -c -
+          dpkg-deb -x "${DEB_PATH}" "${LIBSSL11_DIR}"
+          rm -f "${DEB_PATH}"
+
+      - name: Configure scoped PKGTOOL_LD_LIBRARY_PATH
+        run: |
+          LIB_DIR="${LIBSSL11_DIR}/usr/lib/x86_64-linux-gnu"
+          test -e "${LIB_DIR}/libssl.so.1.1"
+          test -e "${LIB_DIR}/libcrypto.so.1.1"
+          echo "PKGTOOL_LD_LIBRARY_PATH=${LIB_DIR}" >> "${GITHUB_ENV}"
+
+      - name: Cache OpenOrbis PS4 Toolchain v0.5.4
+        id: cache-oo
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.OO_ROOT }}
+          key: openorbis-${{ env.OO_VERSION }}-llvm18-linux-x64
+
+      - name: Download OpenOrbis PS4 Toolchain v0.5.4
+        if: steps.cache-oo.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "${OO_ROOT}"
+          curl -fsSL \
+            "https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/${OO_VERSION}/toolchain-llvm-18.tar.gz" \
+            | tar -xz -C "${OO_ROOT}"
+
+      - name: Export and verify OO_PS4_TOOLCHAIN
+        run: |
+          if [[ -f "${OO_ROOT}/OpenOrbis/PS4Toolchain/link.x" ]]; then
+            OO_DIR="${OO_ROOT}/OpenOrbis/PS4Toolchain"
+          elif [[ -f "${OO_ROOT}/link.x" ]]; then
+            OO_DIR="${OO_ROOT}"
+          else
+            echo "ERROR: link.x not found under ${OO_ROOT}" >&2
+            find "${OO_ROOT}" -maxdepth 4 -name link.x >&2 || true
+            exit 1
+          fi
+          test -f "${OO_DIR}/lib/crt1.o"
+          test -e "${OO_DIR}/bin/linux/create-fself"
+          test -e "${OO_DIR}/bin/linux/PkgTool.Core"
+          chmod +x "${OO_DIR}/bin/linux/"*
+          echo "OO_PS4_TOOLCHAIN=${OO_DIR}" >> "${GITHUB_ENV}"
+          echo "Resolved OO_PS4_TOOLCHAIN=${OO_DIR}"
+
+      - name: Cache PS4 curl + mbedTLS static install
+        id: cache-curl-mbedtls
+        uses: actions/cache@v4
+        with:
+          path: third_party/curl_mbedtls/install
+          key: ps4-curl-mbedtls-${{ env.OO_VERSION }}-llvm18-m${{ env.MBEDTLS_VERSION }}-c${{ env.CURL_VERSION }}-${{ hashFiles('third_party/curl_mbedtls/build_ps4_curl_mbedtls.sh', 'common/orbis_overlay/**') }}
+
+      - name: Build PS4 static mbedTLS + curl
+        if: steps.cache-curl-mbedtls.outputs.cache-hit != 'true'
+        run: |
+          SRC_ROOT="${RUNNER_TEMP}/src-net"
+          rm -rf "${SRC_ROOT}"
+          mkdir -p "${SRC_ROOT}/mbedtls" "${SRC_ROOT}/curl"
+          curl -fsSL \
+            "https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-${MBEDTLS_VERSION}/mbedtls-${MBEDTLS_VERSION}.tar.bz2" \
+            | tar -xj --strip-components=1 -C "${SRC_ROOT}/mbedtls"
+          curl -fsSL \
+            "https://github.com/curl/curl/releases/download/${CURL_TAG}/curl-${CURL_VERSION}.tar.xz" \
+            | tar -xJ --strip-components=1 -C "${SRC_ROOT}/curl"
+          MBEDTLS_SRC_DIR="${SRC_ROOT}/mbedtls" \
+          CURL_SRC_DIR="${SRC_ROOT}/curl" \
+            bash third_party/curl_mbedtls/build_ps4_curl_mbedtls.sh
+
+      - name: Cache PS4 SDL2 static install
+        id: cache-sdl2
+        uses: actions/cache@v4
+        with:
+          path: third_party/sdl2/install
+          key: ps4-sdl2-${{ env.OO_VERSION }}-llvm18-s${{ env.SDL2_VERSION }}-${{ hashFiles('third_party/sdl2/build_ps4_sdl2.sh', 'third_party/sdl2/orbis_video/**', 'common/orbis_overlay/**') }}
+
+      - name: Build PS4 static SDL2 (SceVideoOut software framebuffer)
+        if: steps.cache-sdl2.outputs.cache-hit != 'true'
+        run: |
+          SRC_ROOT="${RUNNER_TEMP}/src-sdl2"
+          rm -rf "${SRC_ROOT}"
+          mkdir -p "${SRC_ROOT}/SDL2"
+          curl -fsSL \
+            "https://github.com/libsdl-org/SDL/releases/download/release-${SDL2_VERSION}/SDL2-${SDL2_VERSION}.tar.gz" \
+            | tar -xz --strip-components=1 -C "${SRC_ROOT}/SDL2"
+          SDL2_SRC_DIR="${SRC_ROOT}/SDL2" \
+            bash third_party/sdl2/build_ps4_sdl2.sh
+
+      - name: Configure and build BGM4 PS4 ELFs
+        run: |
+          cmake -S . -B build-ps4 -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE=cmake/openorbis-toolchain.cmake \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-ps4 -j"$(nproc)"
+
+      - name: Package BGM4.pkg
+        run: |
+          bash pkg/make_pkg.sh build-ps4/eboot.elf build-ps4/eboot2.elf build-ps4/pkg
+          cp build-ps4/pkg/stage/eboot.bin build-ps4/pkg/stage/eboot2.bin build-ps4/pkg/
+          ls -lh build-ps4/pkg/BGM4.pkg build-ps4/pkg/eboot.bin build-ps4/pkg/eboot2.bin
+
+      - name: Upload PS4 PKG and binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: BGM4-PS4-pkg
+          if-no-files-found: error
+          path: |
+            build-ps4/pkg/BGM4.pkg
+            build-ps4/pkg/eboot.bin
+            build-ps4/pkg/eboot2.bin
+
+  release:
+    needs: ps4-pkg
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download PS4 PKG artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: BGM4-PS4-pkg
+          path: dist
+
+      - name: Attach PKG to GitHub Release on v* tags
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/BGM4.pkg
+            dist/eboot.bin
+            dist/eboot2.bin

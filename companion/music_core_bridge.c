@@ -15,6 +15,9 @@
 #include <orbis/AudioOut.h>
 #include <orbis/Sysmodule.h>
 #include <orbis/libkernel.h>
+#ifndef ORBIS_AUDIO_OUT_PORT_TYPE_BGM
+#define ORBIS_AUDIO_OUT_PORT_TYPE_BGM 1
+#endif
 #define BGM4_SYSMODULE_CUSTOM_MUSIC_CORE 0x800000E6U
 #endif
 

@@ -58,6 +58,16 @@ for f in "${EBOOT_ELF}" "${EBOOT2_ELF}" "${SFO_JSON}" "${ICON0_PATH}"; do
     fi
 done
 
+run_pkg_tool() {
+    if [[ -n "${PKGTOOL_LD_LIBRARY_PATH:-}" ]]; then
+        DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 \
+            LD_LIBRARY_PATH="${PKGTOOL_LD_LIBRARY_PATH}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
+            "${PKG_TOOL_BIN}" "$@"
+    else
+        DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 "${PKG_TOOL_BIN}" "$@"
+    fi
+}
+
 mkdir -p "${OUT_DIR}"
 OUT_DIR="$(cd "${OUT_DIR}" && pwd)"
 
@@ -69,6 +79,30 @@ PKG_PATH="${OUT_DIR}/BGM4.pkg"
 rm -rf "${STAGE_DIR}" "${WORK_DIR}"
 mkdir -p "${STAGE_DIR}/sce_sys" "${WORK_DIR}"
 cp "${ICON0_PATH}" "${STAGE_DIR}/sce_sys/icon0.png"
+
+STAGED_EXTRA_FILES=()
+stage_optional_module() {
+    local rel_dst="$1"
+    shift
+    for cand in "$@"; do
+        if [[ -f "${cand}" ]]; then
+            mkdir -p "${STAGE_DIR}/$(dirname "${rel_dst}")"
+            cp "${cand}" "${STAGE_DIR}/${rel_dst}"
+            STAGED_EXTRA_FILES+=("${rel_dst}")
+            return 0
+        fi
+    done
+    return 0
+}
+stage_optional_module "sce_module/libc.prx" \
+    "${OO_PS4_TOOLCHAIN}/src/modules/libc.prx" \
+    "${OO_PS4_TOOLCHAIN}/samples/hello_world/sce_module/libc.prx"
+stage_optional_module "sce_module/libSceFios2.prx" \
+    "${OO_PS4_TOOLCHAIN}/src/modules/libSceFios2.prx" \
+    "${OO_PS4_TOOLCHAIN}/samples/hello_world/sce_module/libSceFios2.prx"
+stage_optional_module "sce_sys/about/right.sprx" \
+    "${OO_PS4_TOOLCHAIN}/src/modules/right.sprx" \
+    "${OO_PS4_TOOLCHAIN}/samples/hello_world/sce_sys/about/right.sprx"
 
 SYSTEM_VER_HEX="$(python3 -c 'import json,sys; print("0x%08x" % (int(json.load(open(sys.argv[1]))["SYSTEM_VER"]) & 0xFFFFFFFF))' "${SFO_JSON}")"
 FSELF_FWVERSION="${FSELF_FWVERSION:-${SYSTEM_VER_HEX}}"
@@ -169,11 +203,49 @@ PY
 CONTENT_ID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["CONTENT_ID"])' "${SFO_JSON}")"
 TIMESTAMP="$(date -u '+%Y-%m-%d %H:%M:%S')"
 
-python3 - "${GP4_PATH}" "${TIMESTAMP}" "${CONTENT_ID}" "${STAGE_DIR}" <<'PY'
+python3 - "${GP4_PATH}" "${TIMESTAMP}" "${CONTENT_ID}" "${STAGE_DIR}" "${STAGED_EXTRA_FILES[@]+"${STAGED_EXTRA_FILES[@]}"}" <<'PY'
+import posixpath
 import sys
 from xml.sax.saxutils import escape, quoteattr
 
 gp4_path, timestamp, content_id, stage_dir = sys.argv[1:5]
+extra_files = sys.argv[5:]
+
+rel_files = [
+    "eboot.bin",
+    "eboot2.bin",
+    "sce_sys/param.sfo",
+    "sce_sys/icon0.png",
+] + extra_files
+
+file_lines = [
+    f'    <file targ_path={quoteattr(rel)} orig_path={quoteattr(f"{stage_dir}/{rel}")}/>'
+    for rel in rel_files
+]
+
+tree = {}
+for rel in rel_files:
+    d = posixpath.dirname(rel)
+    if not d:
+        continue
+    cur = tree
+    for part in d.split("/"):
+        cur = cur.setdefault(part, {})
+
+def render_dirs(node, indent):
+    lines = []
+    for name in sorted(node):
+        children = node[name]
+        if children:
+            lines.append(f'{indent}<dir targ_name={quoteattr(name)}>')
+            lines.extend(render_dirs(children, indent + "  "))
+            lines.append(f'{indent}</dir>')
+        else:
+            lines.append(f'{indent}<dir targ_name={quoteattr(name)}/>')
+    return lines
+
+files_xml = "\n".join(file_lines)
+rootdir_xml = "\n".join(render_dirs(tree, "    "))
 
 xml = f"""<?xml version="1.0" encoding="utf-8" standalone="yes"?>
 <psproject fmt="gp4" version="1000">
@@ -192,13 +264,10 @@ xml = f"""<?xml version="1.0" encoding="utf-8" standalone="yes"?>
     </chunk_info>
   </volume>
   <files img_no="0">
-    <file targ_path="eboot.bin" orig_path={quoteattr(f"{stage_dir}/eboot.bin")}/>
-    <file targ_path="eboot2.bin" orig_path={quoteattr(f"{stage_dir}/eboot2.bin")}/>
-    <file targ_path="sce_sys/param.sfo" orig_path={quoteattr(f"{stage_dir}/sce_sys/param.sfo")}/>
-    <file targ_path="sce_sys/icon0.png" orig_path={quoteattr(f"{stage_dir}/sce_sys/icon0.png")}/>
+{files_xml}
   </files>
   <rootdir>
-    <dir targ_name="sce_sys"/>
+{rootdir_xml}
   </rootdir>
 </psproject>
 """
@@ -208,9 +277,9 @@ PY
 
 rm -f "${PKG_PATH}"
 if [[ "${PKG_TOOL_KIND}" == "orbis-pub-cmd" ]]; then
-    "${PKG_TOOL_BIN}" img_create "${GP4_PATH}" "${PKG_PATH}"
+    run_pkg_tool img_create "${GP4_PATH}" "${PKG_PATH}"
 else
-    "${PKG_TOOL_BIN}" pkg_build "${GP4_PATH}" "${OUT_DIR}"
+    run_pkg_tool pkg_build "${GP4_PATH}" "${OUT_DIR}"
     if [[ ! -f "${PKG_PATH}" && -f "${OUT_DIR}/${CONTENT_ID}.pkg" ]]; then
         mv "${OUT_DIR}/${CONTENT_ID}.pkg" "${PKG_PATH}"
     fi
