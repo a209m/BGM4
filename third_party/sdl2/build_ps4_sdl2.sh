@@ -23,18 +23,29 @@ if [[ ! -f "${OO_PS4_TOOLCHAIN}/lib/crt1.o" ]]; then
     exit 1
 fi
 
-CC="${CC:-clang}"
-AR="${AR:-llvm-ar}"
-RANLIB="${RANLIB:-llvm-ranlib}"
-LD="${LD:-ld.lld}"
-NM="${NM:-llvm-nm}"
-STRIP="${STRIP:-llvm-strip}"
-OBJDUMP="${OBJDUMP:-llvm-objdump}"
+resolve_tool() {
+    local name="$1"
+    local resolved
+    resolved="$(command -v "${name}" 2>/dev/null || true)"
+    if [[ -z "${resolved}" ]]; then
+        echo "ERROR: Required build tool not found in PATH: ${name}" >&2
+        exit 1
+    fi
+    printf '%s\n' "${resolved}"
+}
+
+CC="$(resolve_tool "${CC:-clang}")"
+AR="$(resolve_tool "${AR:-llvm-ar}")"
+RANLIB="$(resolve_tool "${RANLIB:-llvm-ranlib}")"
+LD="$(resolve_tool "${LD:-ld.lld}")"
+NM="$(resolve_tool "${NM:-llvm-nm}")"
+STRIP="$(resolve_tool "${STRIP:-llvm-strip}")"
+OBJDUMP="$(resolve_tool "${OBJDUMP:-llvm-objdump}")"
 PKG_CONFIG=false
 PKG_CONFIG_LIBDIR=""
 export LD NM STRIP OBJDUMP PKG_CONFIG PKG_CONFIG_LIBDIR
 
-LD_PATH="$(command -v "${LD}" 2>/dev/null || echo "${LD}")"
+LD_PATH="${LD}"
 ORBIS_CFLAGS=(
     -target x86_64-pc-freebsd12-elf
     -march=btver2

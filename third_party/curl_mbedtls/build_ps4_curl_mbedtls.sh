@@ -25,18 +25,29 @@ if [[ ! -f "${OO_PS4_TOOLCHAIN}/lib/crt1.o" ]]; then
     exit 1
 fi
 
-CC="${CC:-clang}"
-AR="${AR:-llvm-ar}"
-RANLIB="${RANLIB:-llvm-ranlib}"
-LD="${LD:-ld.lld}"
-NM="${NM:-llvm-nm}"
-STRIP="${STRIP:-llvm-strip}"
-OBJDUMP="${OBJDUMP:-llvm-objdump}"
+resolve_tool() {
+    local name="$1"
+    local resolved
+    resolved="$(command -v "${name}" 2>/dev/null || true)"
+    if [[ -z "${resolved}" ]]; then
+        echo "ERROR: Required build tool not found in PATH: ${name}" >&2
+        exit 1
+    fi
+    printf '%s\n' "${resolved}"
+}
+
+CC="$(resolve_tool "${CC:-clang}")"
+AR="$(resolve_tool "${AR:-llvm-ar}")"
+RANLIB="$(resolve_tool "${RANLIB:-llvm-ranlib}")"
+LD="$(resolve_tool "${LD:-ld.lld}")"
+NM="$(resolve_tool "${NM:-llvm-nm}")"
+STRIP="$(resolve_tool "${STRIP:-llvm-strip}")"
+OBJDUMP="$(resolve_tool "${OBJDUMP:-llvm-objdump}")"
 PKG_CONFIG=false
 PKG_CONFIG_LIBDIR=""
 export LD NM STRIP OBJDUMP PKG_CONFIG PKG_CONFIG_LIBDIR
 
-LD_PATH="$(command -v "${LD}" 2>/dev/null || echo "${LD}")"
+LD_PATH="${LD}"
 ORBIS_CFLAGS=(
     -target x86_64-pc-freebsd12-elf
     -march=btver2
@@ -123,13 +134,13 @@ cmake -S "${MBEDTLS_SRC_DIR}" -B "${MBEDTLS_BUILD_DIR}" \
     -DCMAKE_CROSSCOMPILING=TRUE \
     -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
     -DCMAKE_PROJECT_INCLUDE="${MBEDTLS_BUILD_DIR}/bgm4_user_cfg.cmake" \
-    -DCMAKE_C_COMPILER="${CC}" \
-    -DCMAKE_LINKER="${LD_PATH}" \
-    -DCMAKE_AR="${AR}" \
-    -DCMAKE_RANLIB="${RANLIB}" \
-    -DCMAKE_NM="${NM}" \
-    -DCMAKE_STRIP="${STRIP}" \
-    -DCMAKE_OBJDUMP="${OBJDUMP}" \
+    -DCMAKE_C_COMPILER:FILEPATH="${CC}" \
+    -DCMAKE_LINKER:FILEPATH="${LD_PATH}" \
+    -DCMAKE_AR:FILEPATH="${AR}" \
+    -DCMAKE_RANLIB:FILEPATH="${RANLIB}" \
+    -DCMAKE_NM:FILEPATH="${NM}" \
+    -DCMAKE_STRIP:FILEPATH="${STRIP}" \
+    -DCMAKE_OBJDUMP:FILEPATH="${OBJDUMP}" \
     -DCMAKE_C_FLAGS="${ORBIS_CFLAGS_STR} -I${INSTALL_DIR}/include" \
     -DCMAKE_INSTALL_PREFIX="${INSTALL_DIR}" \
     -DUSE_STATIC_MBEDTLS_LIBRARY=ON \
@@ -188,6 +199,11 @@ EOF
 rm -rf "${CURL_BUILD_DIR}"
 mkdir -p "${CURL_BUILD_DIR}"
 
+CURL_LIBS="-lSceRandom -lc -lkernel"
+if [[ -f "${OO_PS4_TOOLCHAIN}/lib/libpthread.a" || -f "${OO_PS4_TOOLCHAIN}/lib/libpthread.so" ]]; then
+    CURL_LIBS="-lSceRandom -lpthread -lc -lkernel"
+fi
+
 pushd "${CURL_BUILD_DIR}" >/dev/null
 "${CURL_SRC_DIR}/configure" \
     --host=x86_64-pc-freebsd12-elf \
@@ -238,7 +254,7 @@ pushd "${CURL_BUILD_DIR}" >/dev/null
     PKG_CONFIG_LIBDIR="${PKG_CONFIG_LIBDIR}" \
     CFLAGS="${ORBIS_CFLAGS_STR} -I${INSTALL_DIR}/include -DMBEDTLS_USER_CONFIG_FILE=\\\"bgm4_mbedtls_user_config.h\\\"" \
     LDFLAGS="${ORBIS_LDFLAGS_STR} -L${INSTALL_DIR}/lib" \
-    LIBS="-lSceRandom -lpthread -lc -lkernel"
+    LIBS="${CURL_LIBS}"
 
 make -C lib -j"${JOBS}"
 make -C lib install

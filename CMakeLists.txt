@@ -195,6 +195,14 @@ else()
     set(BGM4_PS4_SDL2_LIBDIRS
         "${CMAKE_SOURCE_DIR}/third_party/sdl2/install/lib"
     )
+    set(BGM4_PS4_RUNTIME_LIBS "")
+    if(EXISTS "${OO_PS4_TOOLCHAIN}/lib/libm.a" OR EXISTS "${OO_PS4_TOOLCHAIN}/lib/libm.so")
+        list(APPEND BGM4_PS4_RUNTIME_LIBS m)
+    endif()
+    if(EXISTS "${OO_PS4_TOOLCHAIN}/lib/libpthread.a" OR EXISTS "${OO_PS4_TOOLCHAIN}/lib/libpthread.so")
+        list(APPEND BGM4_PS4_RUNTIME_LIBS pthread)
+    endif()
+    list(APPEND BGM4_PS4_RUNTIME_LIBS c kernel)
 
     # eboot2: pure C11 companion daemon. Zero SDL2, zero ImGui, zero VideoOut (0 MB VRAM).
     add_executable(eboot2
@@ -221,10 +229,7 @@ else()
         SceRandom
         # SceCustomMusicCore loaded dynamically via sceKernelLoadStartModule/sceKernelDlsym
         # in companion/music_core_bridge.c (no hard link dependency on SDK stub archive).
-        m
-        pthread
-        c
-        kernel
+        ${BGM4_PS4_RUNTIME_LIBS}
     )
     bgm4_apply_project_warnings(eboot2)
 
@@ -256,10 +261,7 @@ else()
         SceRandom
         c++
         c++abi
-        m
-        pthread
-        c
-        kernel
+        ${BGM4_PS4_RUNTIME_LIBS}
     )
     bgm4_apply_project_warnings(eboot)
 
